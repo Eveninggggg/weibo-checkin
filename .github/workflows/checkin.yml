@@ -152,6 +152,8 @@ jobs:
           WEIBO_COMMENT_TEXTS: ${{ secrets.WEIBO_COMMENT_TEXTS }}
           WEIBO_POST_TOPICS: ${{ secrets.WEIBO_POST_TOPICS }}
           WEIBO_POST_COMMENT_N: ${{ secrets.WEIBO_POST_COMMENT_N }}
+          WEIBO_POST_GAP_MIN_MS: ${{ secrets.WEIBO_POST_GAP_MIN_MS }}
+          WEIBO_POST_GAP_MAX_MS: ${{ secrets.WEIBO_POST_GAP_MAX_MS }}
           WEIBO_POST_GAP_MS: ${{ secrets.WEIBO_POST_GAP_MS }}
           # ---- 邮件通知（全部可选；不配置则自动跳过发信）----
           SMTP_HOST: ${{ secrets.SMTP_HOST }}          # 如 smtp.qq.com / smtp.163.com
