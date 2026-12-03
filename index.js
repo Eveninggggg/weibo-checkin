@@ -11,6 +11,14 @@
  *
  * 关键词白名单（可选）：环境变量 WEIBO_KEYWORDS，逗号分隔；留空 = 签到全部超话
  *
+ * 发帖+评论（可选，默认关闭）：
+ *   WEIBO_POST_TEXTS       发帖文本池，每行一条，随机抽；留空 = 不发帖
+ *   WEIBO_COMMENT_TEXTS    评论文本池，每行一条，随机抽；留空 = 不评论
+ *   WEIBO_POST_TOPICS      发帖评论针对的超话白名单（逗号分隔）；留空 = 沿用 WEIBO_KEYWORDS
+ *   WEIBO_POST_COMMENT_N   每个超话评论几条（默认 4）
+ *   WEIBO_POST_GAP_MS      写操作间隔毫秒（默认 8000，含随机抖动）
+ *   说明：文本池两个都配了才会真正执行；只对「梓渝」执行就把 WEIBO_POST_TOPICS 设为「梓渝」。
+ *
  * 邮件通知（可选，见 mailer.js）：
  *   SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / ALERT_TO
  *   配置后：① 每次签到结果发邮件  ② Cookie 7 天内到期发预警  ③ Cookie 失效立刻告警
@@ -103,6 +111,28 @@ function loadKeywords() {
   return s.split(/[,，]/).map(x => x.trim()).filter(Boolean);
 }
 
+/** 文本池：按行拆分（支持 Secret 里的 \n 真实换行），去空行 */
+function loadTextPool(name) {
+  const s = process.env[name] || '';
+  return s.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+}
+
+/** 发帖+评论配置 */
+function loadPostConfig(keywords) {
+  const postTexts = loadTextPool('WEIBO_POST_TEXTS');
+  const commentTexts = loadTextPool('WEIBO_COMMENT_TEXTS');
+  const enabled = postTexts.length > 0 && commentTexts.length > 0;
+  const topicStr = (process.env.WEIBO_POST_TOPICS || '').trim();
+  const topics = topicStr
+    ? topicStr.split(/[,，]/).map(x => x.trim()).filter(Boolean)
+    : keywords; // 未单独配置 → 沿用签到白名单
+  return {
+    enabled, postTexts, commentTexts, topics,
+    perTopic: Number(process.env.WEIBO_POST_COMMENT_N || 4),
+    gapMs: Number(process.env.WEIBO_POST_GAP_MS || 8000),
+  };
+}
+
 async function main() {
   log('================ 微博超话签到（云端版）开始 ================');
   if (DRY_RUN) log('模式：DRY-RUN（只校验与拉列表，不执行签到）');
@@ -128,6 +158,13 @@ async function main() {
   }
   const keywords = loadKeywords();
   log(`账号数：${accounts.length}｜关键词白名单：${keywords.length ? keywords.join('、') : '（空 = 全部超话）'}`);
+  const postCfg = loadPostConfig(keywords);
+  if (postCfg.enabled) {
+    log(`发帖+评论：已启用｜超话白名单：${postCfg.topics.length ? postCfg.topics.join('、') : '（全部关注超话）'}` +
+      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条`);
+  } else {
+    log('发帖+评论：未启用（配置 WEIBO_POST_TEXTS 与 WEIBO_COMMENT_TEXTS 后开启）');
+  }
 
   // ===== Cookie 时效分析（先体检，再决定还要不要跑签到） =====
   const nowSec = Math.floor(Date.now() / 1000);
@@ -153,6 +190,7 @@ async function main() {
 
   // 真正要签到了，这时才加载 playwright 相关模块
   const { checkinAccount } = loadCheckin();
+  const postAndComment = postCfg.enabled ? require('./posting').postAndComment : null;
 
   const topicGapMs = Number(process.env.WEIBO_TOPIC_GAP_MS || 4000);
   // 账号间隔：避免 22 个账号在同一秒内连续签到（这是最明显的机器特征）。
@@ -162,6 +200,7 @@ async function main() {
   const accountGapMs = Number(process.env.WEIBO_ACCOUNT_GAP_MS || 30000);
 
   let totalNew = 0, totalFail = 0, totalAlready = 0;
+  let totalPosts = 0, totalComments = 0, totalPostFail = 0;
   const failures = [];
   const expiredAccounts = [];
   const accountResults = [];
@@ -202,6 +241,32 @@ async function main() {
     });
     if (r.failedCheckin > 0) failures.push(`${acc.name}: ${r.failedCheckin} 个超话失败`);
 
+    // ===== 发帖 + 评论（独立于签到；失败不影响签到结果） =====
+    if (postAndComment) {
+      log(`—— 账号「${acc.name}」发帖+评论开始 ——`);
+      const pr = await postAndComment(acc.cookie, {
+        topics: postCfg.topics,
+        postTexts: postCfg.postTexts,
+        commentTexts: postCfg.commentTexts,
+        perTopic: postCfg.perTopic,
+        gapMs: postCfg.gapMs,
+        log, dryRun: DRY_RUN,
+      });
+      totalPosts += pr.posts || 0;
+      totalComments += pr.comments || 0;
+      totalPostFail += pr.failed || 0;
+      const ar = accountResults[accountResults.length - 1];
+      ar.posts = pr.posts || 0;
+      ar.comments = pr.comments || 0;
+      ar.postFail = pr.failed || 0;
+      ar.postError = pr.error || '';
+      if (pr.error && pr.error !== 'no_texts') {
+        failures.push(`${acc.name}: 发帖评论-${pr.error}`);
+      }
+      log(`账号「${acc.name}」发帖评论完成：发帖${pr.posts} 评论${pr.comments} 失败${pr.failed}` +
+        (pr.error ? `（${pr.error}）` : ''));
+    }
+
     // 账号间隔：等上一个账号跑完再开下一个，模拟真人逐个操作（最后一个不等）
     if (accountGapMs > 0 && !isLast) {
       const jitter = Math.floor(Math.random() * accountGapMs * 0.6); // 0~60% 额外抖动
@@ -213,6 +278,9 @@ async function main() {
 
   log('================ 汇总 ================');
   log(`新签：${totalNew}｜已签：${totalAlready}｜失败：${totalFail}`);
+  if (postCfg.enabled) {
+    log(`发帖评论：发帖${totalPosts}｜评论${totalComments}｜失败${totalPostFail}`);
+  }
   if (failures.length) {
     log('失败明细：');
     failures.forEach(f => log('  · ' + f));
@@ -224,6 +292,7 @@ async function main() {
   await sendSummaryMail({
     accounts, age, accountResults, failures,
     expiredAccounts, totalNew, totalAlready, totalFail,
+    postCfg, totalPosts, totalComments, totalPostFail,
     dryRun: DRY_RUN,
   });
 
@@ -242,8 +311,10 @@ async function main() {
 async function sendSummaryMail(ctx) {
   if (!mailConfigured()) return;
 
-  const { accounts, age, accountResults, failures, expiredAccounts, totalNew, totalAlready, totalFail, dryRun } = ctx;
+  const { accounts, age, accountResults, failures, expiredAccounts, totalNew, totalAlready, totalFail,
+    postCfg, totalPosts, totalComments, totalPostFail, dryRun } = ctx;
   const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const postOn = !!(postCfg && postCfg.enabled);
 
   const hasFail = failures.length > 0;
   const hasSoon = age.soonExpiring.length > 0;
@@ -289,6 +360,7 @@ async function sendSummaryMail(ctx) {
   L.push('='.repeat(46));
   L.push(`账号数：${accounts.length}`);
   L.push(`新签到：${totalNew}｜已签到：${totalAlready}｜失败：${totalFail}`);
+  if (postOn) L.push(`发帖：${totalPosts}｜评论：${totalComments}｜发帖评论失败：${totalPostFail}`);
   L.push('');
 
   if (expiredAccounts.length) {
@@ -354,6 +426,11 @@ async function sendSummaryMail(ctx) {
   H.push(stat('新签到', totalNew, '#1a7f37'));
   H.push(stat('已签到', totalAlready, '#24292f'));
   H.push(stat('失败', totalFail, totalFail ? '#cf222e' : '#1a7f37'));
+  if (postOn) {
+    H.push(stat('发帖', totalPosts, '#1a7f37'));
+    H.push(stat('评论', totalComments, '#1a7f37'));
+    if (totalPostFail) H.push(stat('发帖评论失败', totalPostFail, '#cf222e'));
+  }
   if (age.soonExpiring.length) H.push(stat(`Cookie ≤${age.warnDays}天`, age.soonExpiring.length, '#bf8700'));
   H.push(`</tr></table>`);
   if (dryRun) H.push(`<p style="color:#8250df;margin:0 0 12px">（DRY-RUN 模式：只校验身份与拉列表，未真正签到）</p>`);
@@ -428,12 +505,15 @@ function formatAccountHtml(rows) {
     if (r.fail > 0) return '<span style="color:#bf8700">⚠️ 部分失败</span>';
     return '<span style="color:#1a7f37">✅ 正常</span>';
   };
+  const showPost = rows.some(r => r.posts !== undefined || r.comments !== undefined);
   const trs = rows.map((r) => `<tr>
     <td style="padding:6px 10px;border:1px solid #e1e4e8">${escapeHtmlLite(r.name)}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8">${badge(r)}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center">${r.new}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center">${r.already}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:${r.fail ? '#cf222e' : '#57606a'}">${r.fail}</td>
+    ${showPost ? `<td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.posts || 0}</td>
+    <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.comments || 0}</td>` : ''}
   </tr>`).join('');
   return `<table style="border-collapse:collapse;font-family:-apple-system,'Microsoft YaHei',sans-serif;font-size:13px">
     <tr style="background:#f6f8fa">
@@ -442,6 +522,8 @@ function formatAccountHtml(rows) {
       <th style="padding:6px 10px;border:1px solid #e1e4e8">新签</th>
       <th style="padding:6px 10px;border:1px solid #e1e4e8">已签</th>
       <th style="padding:6px 10px;border:1px solid #e1e4e8">失败</th>
+      ${showPost ? `<th style="padding:6px 10px;border:1px solid #e1e4e8">发帖</th>
+      <th style="padding:6px 10px;border:1px solid #e1e4e8">评论</th>` : ''}
     </tr>${trs}</table>`;
 }
 
