@@ -31,8 +31,8 @@ on:
     #    且 MAIL_ALWAYS=0 时重复运行不会发多余邮件，多跑几次完全无害，
     #    哪一次先被调度到，哪一次就完成当天的签到。
     - cron: '7 1 * * *'      # 主：  北京 09:07
-    - cron: '23 2 * * *'     # 备1： 北京 10:23
-    - cron: '41 3 * * *'     # 备2： 北京 11:41
+    # cron: '23 2 * * *'     # 备1： 北京 10:23
+    # cron: '41 3 * * *'     # 备2： 北京 11:41
 
   # 【外部定时触发】用 cron-job.org 等外部服务准点唤起本工作流，
   # 彻底绕开 GitHub 自带调度器的延迟/丢单问题。详见《外部定时触发方案.md》。
@@ -152,9 +152,17 @@ jobs:
           WEIBO_COMMENT_TEXTS: ${{ secrets.WEIBO_COMMENT_TEXTS }}
           WEIBO_POST_TOPICS: ${{ secrets.WEIBO_POST_TOPICS }}
           WEIBO_POST_COMMENT_N: ${{ secrets.WEIBO_POST_COMMENT_N }}
+          WEIBO_POST_REPOST_N: ${{ secrets.WEIBO_POST_REPOST_N }}
+          WEIBO_POST_FILTER_WORDS: ${{ secrets.WEIBO_POST_FILTER_WORDS }}
+          WEIBO_COMMENT_FIXED: ${{ secrets.WEIBO_COMMENT_FIXED }}
+          WEIBO_REPOST_FIXED: ${{ secrets.WEIBO_REPOST_FIXED }}
           WEIBO_POST_GAP_MIN_MS: ${{ secrets.WEIBO_POST_GAP_MIN_MS }}
           WEIBO_POST_GAP_MAX_MS: ${{ secrets.WEIBO_POST_GAP_MAX_MS }}
           WEIBO_POST_GAP_MS: ${{ secrets.WEIBO_POST_GAP_MS }}
+          # ---- 活动页任务（可选；WEIBO_ACTIVITY_URL 留空 = 完全跳过）----
+          WEIBO_ACTIVITY_URL: ${{ secrets.WEIBO_ACTIVITY_URL }}
+          WEIBO_ACTIVITY_STAY_MS: ${{ secrets.WEIBO_ACTIVITY_STAY_MS }}
+          WEIBO_ACTIVITY_MAX_TASKS: ${{ secrets.WEIBO_ACTIVITY_MAX_TASKS }}
           # ---- 邮件通知（全部可选；不配置则自动跳过发信）----
           SMTP_HOST: ${{ secrets.SMTP_HOST }}          # 如 smtp.qq.com / smtp.163.com
           SMTP_PORT: ${{ secrets.SMTP_PORT }}          # 465(默认,SSL) 或 587
