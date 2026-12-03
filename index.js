@@ -16,10 +16,23 @@
  *   WEIBO_COMMENT_TEXTS    评论文本池，每行一条，随机抽；留空 = 不评论
  *   WEIBO_POST_TOPICS      发帖评论针对的超话白名单（逗号分隔）；留空 = 沿用 WEIBO_KEYWORDS
  *   WEIBO_POST_COMMENT_N   每个超话评论几条（默认 4）
+ *   WEIBO_POST_REPOST_N    每个超话转发几条（默认 2，0=不转发）
+ *   WEIBO_POST_FILTER_WORDS帖子筛选关键词（逗号分隔）：只评论/转发含关键词的帖子；留空=不筛选
+ *   WEIBO_COMMENT_FIXED    评论内容固定词（拼在随机文本前面）；留空=不拼
+ *   WEIBO_REPOST_FIXED     转发内容固定词（拼在随机文本前面）；留空=不拼
  *   WEIBO_POST_GAP_MIN_MS  写操作间隔下限毫秒（默认 5000）
  *   WEIBO_POST_GAP_MAX_MS  写操作间隔上限毫秒（默认 15000=15秒，在区间内随机）
  *   WEIBO_POST_GAP_MS      【兼容旧配置】固定间隔毫秒；新配置优先
  *   说明：文本池两个都配了才会真正执行；只对「梓渝」执行就把 WEIBO_POST_TOPICS 设为「梓渝」。
+ *
+ * 活动页任务（可选，默认关闭）：
+ *   WEIBO_ACTIVITY_URL       活动页地址；留空 = 完全跳过（配置了才做）
+ *   WEIBO_ACTIVITY_STAY_MS   打开活动页后停留毫秒（默认 8000，浏览类任务需要停留计时）
+ *   WEIBO_ACTIVITY_MAX_TASKS 最多自动点几个任务按钮（默认 5，0=只打开不点）
+ *   说明：只点「签到/领取/去完成/浏览」类按钮；分享/邀请/支付类绝不点击。
+ *         注意：微博 App 客户端专属的 wbox 活动页（如年度评选类 t.cn 短链）无法在云端
+ *         浏览器打开，会自动识别并跳过，不影响签到/发帖。
+ *   执行顺序：每个账号 = 签到 → 活动页任务 → 发帖评论转发。
  *
  * 邮件通知（可选，见 mailer.js）：
  *   SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / ALERT_TO
@@ -128,11 +141,31 @@ function loadPostConfig(keywords) {
   const topics = topicStr
     ? topicStr.split(/[,，]/).map(x => x.trim()).filter(Boolean)
     : keywords; // 未单独配置 → 沿用签到白名单
+  const filterStr = (process.env.WEIBO_POST_FILTER_WORDS || '').trim();
+  const filterWords = filterStr
+    ? filterStr.split(/[,，]/).map(x => x.trim()).filter(Boolean)
+    : [];
   return {
     enabled, postTexts, commentTexts, topics,
     perTopic: Number(process.env.WEIBO_POST_COMMENT_N || 4),
+    repostN: Number(process.env.WEIBO_POST_REPOST_N || 2),
+    filterWords,
+    commentFixed: (process.env.WEIBO_COMMENT_FIXED || '').trim(),
+    repostFixed: (process.env.WEIBO_REPOST_FIXED || '').trim(),
     gapMinMs: Number(process.env.WEIBO_POST_GAP_MIN_MS || 5000),
     gapMaxMs: Number(process.env.WEIBO_POST_GAP_MAX_MS || process.env.WEIBO_POST_GAP_MS || 15000),
+  };
+}
+
+/** 活动页任务配置（URL 留空 = 不做） */
+function loadActivityConfig() {
+  const url = (process.env.WEIBO_ACTIVITY_URL || '').trim();
+  return {
+    url,
+    stayMs: Number(process.env.WEIBO_ACTIVITY_STAY_MS || 8000),
+    maxTasks: Number(process.env.WEIBO_ACTIVITY_MAX_TASKS || 5),
+    gapMinMs: Number(process.env.WEIBO_ACTIVITY_GAP_MIN_MS || 3000),
+    gapMaxMs: Number(process.env.WEIBO_ACTIVITY_GAP_MAX_MS || 8000),
   };
 }
 
@@ -162,9 +195,17 @@ async function main() {
   const keywords = loadKeywords();
   log(`账号数：${accounts.length}｜关键词白名单：${keywords.length ? keywords.join('、') : '（空 = 全部超话）'}`);
   const postCfg = loadPostConfig(keywords);
+  const actCfg = loadActivityConfig();
+  if (actCfg.url) {
+    log(`活动页任务：已启用｜${actCfg.url.slice(0, 80)}｜停留 ${actCfg.stayMs / 1000} 秒｜最多点 ${actCfg.maxTasks} 个任务`);
+  } else {
+    log('活动页任务：未启用（配置 WEIBO_ACTIVITY_URL 后开启）');
+  }
   if (postCfg.enabled) {
     log(`发帖+评论：已启用｜超话白名单：${postCfg.topics.length ? postCfg.topics.join('、') : '（全部关注超话）'}` +
-      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条｜间隔 ${postCfg.gapMinMs/1000}~${postCfg.gapMaxMs/1000} 秒随机`);
+      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条｜每超话转发 ${postCfg.repostN} 条` +
+      (postCfg.filterWords.length ? `｜只挑含 [${postCfg.filterWords.join('、')}] 的帖子` : '｜不筛选帖子') +
+      `｜间隔 ${postCfg.gapMinMs/1000}~${postCfg.gapMaxMs/1000} 秒随机`);
   } else {
     log('发帖+评论：未启用（配置 WEIBO_POST_TEXTS 与 WEIBO_COMMENT_TEXTS 后开启）');
   }
@@ -194,6 +235,7 @@ async function main() {
   // 真正要签到了，这时才加载 playwright 相关模块
   const { checkinAccount } = loadCheckin();
   const postAndComment = postCfg.enabled ? require('./posting').postAndComment : null;
+  const runActivityTasks = actCfg.url ? require('./activity').runActivityTasks : null;
 
   const topicGapMs = Number(process.env.WEIBO_TOPIC_GAP_MS || 4000);
   // 账号间隔：避免 22 个账号在同一秒内连续签到（这是最明显的机器特征）。
@@ -203,7 +245,8 @@ async function main() {
   const accountGapMs = Number(process.env.WEIBO_ACCOUNT_GAP_MS || 30000);
 
   let totalNew = 0, totalFail = 0, totalAlready = 0;
-  let totalPosts = 0, totalComments = 0, totalPostFail = 0;
+  let totalPosts = 0, totalComments = 0, totalReposts = 0, totalPostFail = 0;
+  let totalActivityTasks = 0;
   const failures = [];
   const expiredAccounts = [];
   const accountResults = [];
@@ -223,7 +266,17 @@ async function main() {
     }
 
     log(`—— 账号「${acc.name}」开始 ——`);
-    const r = await checkinAccount(acc.cookie, keywords, { topicGapMs, log, dryRun: DRY_RUN });
+    // 【故障隔离①】签到步骤：异常只记录本账号，不影响后续账号
+    let r;
+    try {
+      r = await checkinAccount(acc.cookie, keywords, { topicGapMs, log, dryRun: DRY_RUN });
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      log(`❌ 账号「${acc.name}」签到步骤异常：${msg}（跳过该账号，继续下一个）`);
+      failures.push(`${acc.name}: 签到异常-${msg.slice(0, 80)}`);
+      accountResults.push({ name: acc.name, status: 'error', new: 0, already: 0, fail: 0, error: 'checkin_exception' });
+      continue;
+    }
     if (r.error) {
       log(`账号「${acc.name}」异常：${r.error}`);
       failures.push(`${acc.name}: ${r.error}`);
@@ -244,24 +297,64 @@ async function main() {
     });
     if (r.failedCheckin > 0) failures.push(`${acc.name}: ${r.failedCheckin} 个超话失败`);
 
+    // ===== 活动页任务（独立于签到；失败不影响主流程）=====
+    // 【故障隔离②】活动页任何异常（含 require/浏览器崩溃）都不影响签到结果和后续步骤
+    let actResult = null;
+    if (runActivityTasks) {
+      log(`—— 账号「${acc.name}」活动页任务开始 ——`);
+      try {
+        actResult = await runActivityTasks(acc.cookie, {
+          url: actCfg.url,
+          stayMs: actCfg.stayMs,
+          maxTasks: actCfg.maxTasks,
+          gapMinMs: actCfg.gapMinMs,
+          gapMaxMs: actCfg.gapMaxMs,
+          log, dryRun: DRY_RUN,
+        });
+      } catch (e) {
+        actResult = { tasksDone: 0, error: String((e && e.message) || e).slice(0, 120) };
+      }
+      const ar = accountResults[accountResults.length - 1];
+      ar.activity = actResult.tasksDone || 0;
+      if (actResult.error) {
+        // 活动页是附加动作：失败只警告，不影响整体成败（避免 Actions 误标红）
+        log(`⚠️ 账号「${acc.name}」活动页任务：${actResult.error === 'page_blocked' ? '页面被客户端校验拦截，已跳过（不影响签到/发帖）' : '异常 ' + actResult.error + '（不影响签到/发帖）'}`);
+      } else {
+        log(`账号「${acc.name}」活动页任务完成：点任务 ${actResult.tasksDone} 个`);
+      }
+    }
+
     // ===== 发帖 + 评论（独立于签到；失败不影响签到结果） =====
+    // 【故障隔离③】发帖评论任何异常都不影响签到结果和后续账号
     if (postAndComment) {
       log(`—— 账号「${acc.name}」发帖+评论开始 ——`);
-      const pr = await postAndComment(acc.cookie, {
-        topics: postCfg.topics,
-        postTexts: postCfg.postTexts,
-        commentTexts: postCfg.commentTexts,
-        perTopic: postCfg.perTopic,
-        gapMinMs: postCfg.gapMinMs,
-        gapMaxMs: postCfg.gapMaxMs,
-        log, dryRun: DRY_RUN,
-      });
+      let pr;
+      try {
+        pr = await postAndComment(acc.cookie, {
+          topics: postCfg.topics,
+          postTexts: postCfg.postTexts,
+          commentTexts: postCfg.commentTexts,
+          perTopic: postCfg.perTopic,
+          repostN: postCfg.repostN,
+          filterWords: postCfg.filterWords,
+          commentFixed: postCfg.commentFixed,
+          repostFixed: postCfg.repostFixed,
+          gapMinMs: postCfg.gapMinMs,
+          gapMaxMs: postCfg.gapMaxMs,
+          log, dryRun: DRY_RUN,
+        });
+      } catch (e) {
+        pr = { posts: 0, comments: 0, reposts: 0, failed: 0, error: String((e && e.message) || e).slice(0, 120) };
+      }
+      if (actResult && actResult.tasksDone) totalActivityTasks += actResult.tasksDone;
       totalPosts += pr.posts || 0;
       totalComments += pr.comments || 0;
+      totalReposts += pr.reposts || 0;
       totalPostFail += pr.failed || 0;
       const ar = accountResults[accountResults.length - 1];
       ar.posts = pr.posts || 0;
       ar.comments = pr.comments || 0;
+      ar.reposts = pr.reposts || 0;
       ar.postFail = pr.failed || 0;
       ar.postError = pr.error || '';
       if (pr.error && pr.error !== 'no_texts') {
@@ -283,7 +376,10 @@ async function main() {
   log('================ 汇总 ================');
   log(`新签：${totalNew}｜已签：${totalAlready}｜失败：${totalFail}`);
   if (postCfg.enabled) {
-    log(`发帖评论：发帖${totalPosts}｜评论${totalComments}｜失败${totalPostFail}`);
+    log(`发帖评论：发帖${totalPosts}｜评论${totalComments}｜转发${totalReposts}｜失败${totalPostFail}`);
+  }
+  if (actCfg.url) {
+    log(`活动页任务：共完成 ${totalActivityTasks} 个（URL：${actCfg.url.slice(0, 60)}）`);
   }
   if (failures.length) {
     log('失败明细：');
@@ -292,13 +388,18 @@ async function main() {
     log('全部完成 ✅');
   }
 
-  // ===== 邮件通知 =====
-  await sendSummaryMail({
-    accounts, age, accountResults, failures,
-    expiredAccounts, totalNew, totalAlready, totalFail,
-    postCfg, totalPosts, totalComments, totalPostFail,
-    dryRun: DRY_RUN,
-  });
+  // ===== 邮件通知（【故障隔离④】发信失败不影响运行结果判定） =====
+  try {
+    await sendSummaryMail({
+      accounts, age, accountResults, failures,
+      expiredAccounts, totalNew, totalAlready, totalFail,
+      postCfg, totalPosts, totalComments, totalReposts, totalPostFail,
+      actCfg, totalActivityTasks,
+      dryRun: DRY_RUN,
+    });
+  } catch (e) {
+    log(`⚠️ 汇总邮件发送失败（不影响签到/发帖结果，失败明细见上方日志）：${(e && e.message) || e}`);
+  }
 
   if (failures.length) {
     process.exit(1); // 让 Actions 标记为失败，双重保险（GitHub 也会发通知）
@@ -316,9 +417,10 @@ async function sendSummaryMail(ctx) {
   if (!mailConfigured()) return;
 
   const { accounts, age, accountResults, failures, expiredAccounts, totalNew, totalAlready, totalFail,
-    postCfg, totalPosts, totalComments, totalPostFail, dryRun } = ctx;
+    postCfg, totalPosts, totalComments, totalReposts, totalPostFail, actCfg, totalActivityTasks, dryRun } = ctx;
   const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
   const postOn = !!(postCfg && postCfg.enabled);
+  const actOn = !!(actCfg && actCfg.url);
 
   const hasFail = failures.length > 0;
   const hasSoon = age.soonExpiring.length > 0;
@@ -364,7 +466,8 @@ async function sendSummaryMail(ctx) {
   L.push('='.repeat(46));
   L.push(`账号数：${accounts.length}`);
   L.push(`新签到：${totalNew}｜已签到：${totalAlready}｜失败：${totalFail}`);
-  if (postOn) L.push(`发帖：${totalPosts}｜评论：${totalComments}｜发帖评论失败：${totalPostFail}`);
+  if (postOn) L.push(`发帖：${totalPosts}｜评论：${totalComments}｜转发：${totalReposts || 0}｜发帖评论失败：${totalPostFail}`);
+  if (actOn) L.push(`活动页任务：共完成 ${totalActivityTasks || 0} 个（${String(actCfg.url).slice(0, 60)}）`);
   L.push('');
 
   if (expiredAccounts.length) {
@@ -433,8 +536,10 @@ async function sendSummaryMail(ctx) {
   if (postOn) {
     H.push(stat('发帖', totalPosts, '#1a7f37'));
     H.push(stat('评论', totalComments, '#1a7f37'));
+    H.push(stat('转发', totalReposts || 0, '#1a7f37'));
     if (totalPostFail) H.push(stat('发帖评论失败', totalPostFail, '#cf222e'));
   }
+  if (actOn) H.push(stat('活动页任务', totalActivityTasks || 0, '#1a7f37'));
   if (age.soonExpiring.length) H.push(stat(`Cookie ≤${age.warnDays}天`, age.soonExpiring.length, '#bf8700'));
   H.push(`</tr></table>`);
   if (dryRun) H.push(`<p style="color:#8250df;margin:0 0 12px">（DRY-RUN 模式：只校验身份与拉列表，未真正签到）</p>`);
@@ -509,15 +614,18 @@ function formatAccountHtml(rows) {
     if (r.fail > 0) return '<span style="color:#bf8700">⚠️ 部分失败</span>';
     return '<span style="color:#1a7f37">✅ 正常</span>';
   };
-  const showPost = rows.some(r => r.posts !== undefined || r.comments !== undefined);
+  const showPost = rows.some(r => r.posts !== undefined || r.comments !== undefined || r.reposts !== undefined);
+  const showAct = rows.some(r => r.activity !== undefined);
   const trs = rows.map((r) => `<tr>
     <td style="padding:6px 10px;border:1px solid #e1e4e8">${escapeHtmlLite(r.name)}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8">${badge(r)}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center">${r.new}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center">${r.already}</td>
     <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:${r.fail ? '#cf222e' : '#57606a'}">${r.fail}</td>
+    ${showAct ? `<td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.activity || 0}</td>` : ''}
     ${showPost ? `<td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.posts || 0}</td>
-    <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.comments || 0}</td>` : ''}
+    <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.comments || 0}</td>
+    <td style="padding:6px 10px;border:1px solid #e1e4e8;text-align:center;color:#1a7f37">${r.reposts || 0}</td>` : ''}
   </tr>`).join('');
   return `<table style="border-collapse:collapse;font-family:-apple-system,'Microsoft YaHei',sans-serif;font-size:13px">
     <tr style="background:#f6f8fa">
@@ -526,8 +634,10 @@ function formatAccountHtml(rows) {
       <th style="padding:6px 10px;border:1px solid #e1e4e8">新签</th>
       <th style="padding:6px 10px;border:1px solid #e1e4e8">已签</th>
       <th style="padding:6px 10px;border:1px solid #e1e4e8">失败</th>
+      ${showAct ? `<th style="padding:6px 10px;border:1px solid #e1e4e8">活动</th>` : ''}
       ${showPost ? `<th style="padding:6px 10px;border:1px solid #e1e4e8">发帖</th>
-      <th style="padding:6px 10px;border:1px solid #e1e4e8">评论</th>` : ''}
+      <th style="padding:6px 10px;border:1px solid #e1e4e8">评论</th>
+      <th style="padding:6px 10px;border:1px solid #e1e4e8">转发</th>` : ''}
     </tr>${trs}</table>`;
 }
 

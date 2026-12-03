@@ -38,6 +38,14 @@ function pickRandom(arr) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+/** 组合内容：固定词在前 + 随机文本（固定词为空则纯随机文本） */
+function composeText(fixed, randomText) {
+  const f = String(fixed || '').trim();
+  const r = String(randomText || '').trim();
+  if (f && r) return `${f} ${r}`;
+  return f || r;
+}
+
 /**
  * 生成「写操作间隔」随机函数：在 [min, max] 毫秒区间内均匀随机。
  * 若未传 gapMaxMs（老配置），退回到固定 gapMs + 抖动的旧行为。
@@ -128,21 +136,39 @@ function extractSuperTopics(data) {
 
 /** 从帖子列表响应提取水贴 mid 列表（去重，跳过已置顶/空） */
 function extractPostIds(data) {
+  return extractPosts(data).map(p => p.id);
+}
+
+/** 从帖子列表响应提取水贴 [{id, text}]（text 已去除HTML标签，用于关键词筛选） */
+function extractPosts(data) {
   const out = [];
   const seen = new Set();
   const cards = (data && data.data && data.data.cards) || [];
+  function stripHtml(s) {
+    return String(s || '').replace(/<[^>]+>/g, ' ').replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
   function scan(o) {
     if (!o || typeof o !== 'object') return;
     if (Array.isArray(o)) { o.forEach(scan); return; }
     if (o.mblog && typeof o.mblog === 'object') {
       const m = o.mblog;
       const id = String(m.mid || m.id || '');
-      if (id && !seen.has(id)) { seen.add(id); out.push(id); }
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, text: stripHtml(m.text) });
+      }
     }
     Object.values(o).forEach(scan);
   }
   scan(cards);
   return out;
+}
+
+/** 按关键词筛选帖子：关键词空 = 全部保留；否则帖子文本含任一关键词才保留 */
+function filterPosts(posts, words) {
+  const list = (words || []).map(s => String(s).trim()).filter(Boolean);
+  if (!list.length) return posts.slice();
+  return posts.filter(p => list.some(w => (p.text || '').includes(w)));
 }
 
 /**
@@ -153,6 +179,10 @@ function extractPostIds(data) {
  *   postTexts: string[]     发帖文本池
  *   commentTexts: string[]  评论文本池
  *   perTopic: number        每个超话评论几条（默认4）
+ *   repostN: number         每个超话转发几条（默认2，0=不转发）
+ *   filterWords: string[]   帖子筛选关键词：只挑文本含任一关键词的帖子（空=不筛选）
+ *   commentFixed: string    评论内容固定词（拼在随机文本前面，空=不拼）
+ *   repostFixed: string     转发内容固定词（拼在随机文本前面，空=不拼）
  *   gapMinMs: number        写操作之间的最小等待毫秒（默认5000）
  *   gapMaxMs: number        写操作之间的最大等待毫秒（默认15000=15秒，在此区间内随机）
  *   gapMs: number           【兼容旧配置】固定基础间隔（默认8000，含抖动）
@@ -167,13 +197,21 @@ async function postAndComment(cookieStr, opt = {}) {
   const postTexts = opt.postTexts || [];
   const commentTexts = opt.commentTexts || [];
   const perTopic = Number.isFinite(opt.perTopic) ? opt.perTopic : 4;
+  const repostN = Number.isFinite(opt.repostN) ? Math.max(0, opt.repostN) : 2;
+  const filterWords = Array.isArray(opt.filterWords) ? opt.filterWords : [];
+  const commentFixed = String(opt.commentFixed || '').trim();
+  const repostFixed = String(opt.repostFixed || '').trim();
   const gapMinMs = Number.isFinite(opt.gapMinMs) ? opt.gapMinMs : 5000;
   const gapMaxMs = Number.isFinite(opt.gapMaxMs) ? opt.gapMaxMs : 15000;
   const nextGap = makeGapFn({ gapMinMs, gapMaxMs });
-  log(`发帖评论：写操作间隔在 ${(gapMinMs/1000).toFixed(0)}~${(gapMaxMs/1000).toFixed(0)} 秒内随机`);
+  log(`发帖评论：写操作间隔在 ${(gapMinMs/1000).toFixed(0)}~${(gapMaxMs/1000).toFixed(0)} 秒内随机` +
+    (repostN ? `｜每超话转发 ${repostN} 条` : '｜不转发') +
+    (filterWords.filter(Boolean).length ? `｜只挑含 [${filterWords.join('、')}] 的帖子` : '｜不筛选帖子') +
+    (commentFixed ? `｜评论固定词「${commentFixed}」` : '') +
+    (repostFixed ? `｜转发固定词「${repostFixed}」` : ''));
   const result = {
     ok: false, uid: '', error: '',
-    topics: [], posts: 0, comments: 0, failed: 0,
+    topics: [], posts: 0, comments: 0, reposts: 0, failed: 0,
   };
 
   // 文本池为空 → 没必要启动浏览器
@@ -223,28 +261,65 @@ async function postAndComment(cookieStr, opt = {}) {
       return result;
     }
 
-    // 3) 每个命中超话：找水贴 → 发1帖 → 评论4帖
+    // 3) 每个命中超话：每条评论/转发前都刷新拉最新水贴，保证操作的是新帖
     for (const t of hit) {
-      const row = { name: t.name, cid: t.cid, waterPosts: 0, post: null, comments: [], error: '' };
+      const row = { name: t.name, cid: t.cid, waterPosts: 0, post: null, comments: [], reposts: [], error: '' };
       result.topics.push(row);
 
-      // 3a) 水贴列表（最新发帖 sort_time）；若该超话无内容则退回 feed
-      let water = await pageFetch(page, `${ORIGIN}/api/container/getIndex?containerid=${encodeURIComponent(t.cid + '_-_sort_time')}`);
-      let postIds = (water.data && water.data.ok === 1) ? extractPostIds(water.data) : [];
-      if (!postIds.length) {
-        const feed = await pageFetch(page, `${ORIGIN}/api/container/getIndex?containerid=${encodeURIComponent(t.cid + '_-_feed')}`);
-        postIds = (feed.data && feed.data.ok === 1) ? extractPostIds(feed.data) : [];
-      }
-      row.waterPosts = postIds.length;
-      log(`  「${t.name}」水贴 ${postIds.length} 条`);
+      const MAX_PAGES = 5;               // 一次最多往后翻几页
+      const usedIds = new Set();          // 本轮已用过的帖子，不再重复评论/转发
+
+      /** 拉某页水贴（第1页用 sort_time 最新发帖，无内容退回 feed） */
+      const fetchPage = async (pg) => {
+        const url = `${ORIGIN}/api/container/getIndex?containerid=${encodeURIComponent(t.cid + '_-_sort_time')}${pg > 1 ? '&page=' + pg : ''}`;
+        let r = await pageFetch(page, url);
+        if (pg === 1 && !(r.data && r.data.ok === 1)) {
+          const feed = await pageFetch(page, `${ORIGIN}/api/container/getIndex?containerid=${encodeURIComponent(t.cid + '_-_feed')}`);
+          if (feed.data && feed.data.ok === 1) r = feed;
+        }
+        return (r.data && r.data.ok === 1) ? extractPosts(r.data) : [];
+      };
+
+      /** 刷新拉最新帖：从第1页开始找未用过的命中帖；不够自动往后翻页 */
+      const pickFreshPost = async () => {
+        for (let pg = 1; pg <= MAX_PAGES; pg++) {
+          const posts = await fetchPage(pg);
+          const cands = filterPosts(posts, filterWords).filter(p => !usedIds.has(p.id));
+          if (cands.length) {
+            const pick = cands[Math.floor(Math.random() * cands.length)];
+            usedIds.add(pick.id);
+            return pick;
+          }
+          if (pg > 1 && !posts.length) break; // 后面没有更多帖了
+        }
+        return null;
+      };
+
+      // 首次拉取，展示该超话当前水贴情况
+      const firstPage = await fetchPage(1);
+      row.waterPosts = filterPosts(firstPage, filterWords).length;
+      log(`  「${t.name}」最新水贴 ${row.waterPosts} 条（每条评论/转发前都会刷新拉最新）`);
 
       if (dryRun) {
         const demoPost = `#${t.name}[超话]# ${pickRandom(postTexts) || ''}`;
-        const demoComments = postIds.slice(0, perTopic).map(() => pickRandom(commentTexts) || '');
+        const demoComments = [];
+        for (let i = 0; i < perTopic; i++) {
+          const p = await pickFreshPost();
+          if (!p) break;
+          demoComments.push({ id: p.id, text: composeText(commentFixed, pickRandom(commentTexts)) });
+        }
+        const demoReposts = [];
+        for (let i = 0; i < repostN; i++) {
+          const p = await pickFreshPost();
+          if (!p) break;
+          demoReposts.push({ id: p.id, text: composeText(repostFixed, pickRandom(commentTexts)) });
+        }
         row.post = { text: demoPost, skipped: 'dry-run' };
-        row.comments = demoComments.map(text => ({ text, skipped: 'dry-run' }));
+        row.comments = demoComments.map(c => ({ mid: c.id, text: c.text, skipped: 'dry-run' }));
+        row.reposts = demoReposts.map(c => ({ mid: c.id, text: c.text, skipped: 'dry-run' }));
         log(`  「${t.name}」DRY-RUN 将发帖: ${demoPost.slice(0, 60)}`);
-        log(`  「${t.name}」DRY-RUN 将评论 ${demoComments.length} 条: ${demoComments.map(x => x.slice(0, 20)).join(' / ')}`);
+        log(`  「${t.name}」DRY-RUN 将评论 ${demoComments.length} 条: ${demoComments.map(x => x.text.slice(0, 25)).join(' / ')}`);
+        if (repostN) log(`  「${t.name}」DRY-RUN 将转发 ${demoReposts.length} 条: ${demoReposts.map(x => x.text.slice(0, 25)).join(' / ')}`);
         continue;
       }
 
@@ -271,18 +346,17 @@ async function postAndComment(cookieStr, opt = {}) {
       log(`  「${t.name}」发帖后等待 ${(waitPost/1000).toFixed(1)} 秒`);
       await new Promise(res => setTimeout(res, waitPost));
 
-      // 3c) 评论：从水贴里随机挑 perTopic 条，每条随机抽文本
-      const pool = postIds.slice();
+      // 3c) 评论：每条前都刷新拉最新帖，内容 = 评论固定词 + 随机文本
       for (let i = 0; i < perTopic; i++) {
-        if (!pool.length) break;
-        const idx = Math.floor(Math.random() * pool.length);
-        const mid = pool.splice(idx, 1)[0];
-        const text = pickRandom(commentTexts);
+        const target = await pickFreshPost();
+        if (!target) { log(`  「${t.name}」没有更多新帖可评论，跳过剩余`); break; }
+        const mid = target.id;
+        const text = composeText(commentFixed, pickRandom(commentTexts));
         const cr = await pagePost(page, ORIGIN + '/api/comments/create', { id: mid, mid: mid, content: text });
         if (cr.data && cr.data.ok === 1) {
           result.comments += 1;
           row.comments.push({ mid, text, ok: true });
-          log(`  「${t.name}」✅ 评论 ${mid}: ${text.slice(0, 20)}`);
+          log(`  「${t.name}」✅ 评论 ${mid}: ${text.slice(0, 25)}`);
         } else {
           result.failed += 1;
           const err = safeStr(cr.data || cr.raw || cr.error, 120);
@@ -292,6 +366,28 @@ async function postAndComment(cookieStr, opt = {}) {
         const waitCmt = nextGap();
         log(`  「${t.name}」评论后等待 ${(waitCmt/1000).toFixed(1)} 秒`);
         await new Promise(res => setTimeout(res, waitCmt));
+      }
+
+      // 3d) 转发：每条前都刷新拉最新帖，内容 = 转发固定词 + 随机文本
+      for (let i = 0; i < repostN; i++) {
+        const target = await pickFreshPost();
+        if (!target) { log(`  「${t.name}」没有更多新帖可转发，跳过剩余`); break; }
+        const mid = target.id;
+        const text = composeText(repostFixed, pickRandom(commentTexts));
+        const rp = await pagePost(page, ORIGIN + '/api/statuses/repost', { id: mid, mid: mid, content: text });
+        if (rp.data && rp.data.ok === 1) {
+          result.reposts += 1;
+          row.reposts.push({ mid, text, id: String((rp.data.data || {}).id || ''), ok: true });
+          log(`  「${t.name}」✅ 转发 ${mid}: ${text.slice(0, 25)}`);
+        } else {
+          result.failed += 1;
+          const err = safeStr(rp.data || rp.raw || rp.error, 120);
+          row.reposts.push({ mid, text, ok: false, error: err });
+          log(`  「${t.name}」❌ 转发 ${mid} 失败: ${err}`);
+        }
+        const waitRp = nextGap();
+        log(`  「${t.name}」转发后等待 ${(waitRp/1000).toFixed(1)} 秒`);
+        await new Promise(res => setTimeout(res, waitRp));
       }
     }
 
@@ -306,4 +402,4 @@ async function postAndComment(cookieStr, opt = {}) {
   }
 }
 
-module.exports = { postAndComment, pickRandom, matchKeyword, extractSuperTopics, extractPostIds, makeGapFn };
+module.exports = { postAndComment, pickRandom, composeText, matchKeyword, extractSuperTopics, extractPostIds, extractPosts, filterPosts, makeGapFn };
