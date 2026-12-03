@@ -38,6 +38,20 @@ function pickRandom(arr) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+/**
+ * 生成「写操作间隔」随机函数：在 [min, max] 毫秒区间内均匀随机。
+ * 若未传 gapMaxMs（老配置），退回到固定 gapMs + 抖动的旧行为。
+ */
+function makeGapFn(opt = {}) {
+  if (Number.isFinite(opt.gapMaxMs)) {
+    const lo = Math.max(0, Number.isFinite(opt.gapMinMs) ? opt.gapMinMs : 0);
+    const hi = Math.max(lo, opt.gapMaxMs);
+    return () => lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+  const base = Number.isFinite(opt.gapMs) ? opt.gapMs : 8000;
+  return () => base + Math.floor(Math.random() * base * 0.5);
+}
+
 /** 关键词匹配：空列表=全匹配；支持 | 或 , 分隔的「或」组（与 checkin.js 一致） */
 function matchKeyword(name, keywords) {
   const list = (keywords || []).map(s => String(s).trim()).filter(Boolean);
@@ -139,7 +153,9 @@ function extractPostIds(data) {
  *   postTexts: string[]     发帖文本池
  *   commentTexts: string[]  评论文本池
  *   perTopic: number        每个超话评论几条（默认4）
- *   gapMs: number           写操作之间的基础间隔（默认8000）
+ *   gapMinMs: number        写操作之间的最小等待毫秒（默认5000）
+ *   gapMaxMs: number        写操作之间的最大等待毫秒（默认15000=15秒，在此区间内随机）
+ *   gapMs: number           【兼容旧配置】固定基础间隔（默认8000，含抖动）
  *   log: function
  *   dryRun: boolean
  * }
@@ -151,7 +167,10 @@ async function postAndComment(cookieStr, opt = {}) {
   const postTexts = opt.postTexts || [];
   const commentTexts = opt.commentTexts || [];
   const perTopic = Number.isFinite(opt.perTopic) ? opt.perTopic : 4;
-  const gapMs = Number.isFinite(opt.gapMs) ? opt.gapMs : 8000;
+  const gapMinMs = Number.isFinite(opt.gapMinMs) ? opt.gapMinMs : 5000;
+  const gapMaxMs = Number.isFinite(opt.gapMaxMs) ? opt.gapMaxMs : 15000;
+  const nextGap = makeGapFn({ gapMinMs, gapMaxMs });
+  log(`发帖评论：写操作间隔在 ${(gapMinMs/1000).toFixed(0)}~${(gapMaxMs/1000).toFixed(0)} 秒内随机`);
   const result = {
     ok: false, uid: '', error: '',
     topics: [], posts: 0, comments: 0, failed: 0,
@@ -248,7 +267,9 @@ async function postAndComment(cookieStr, opt = {}) {
         row.error = 'post_failed';
         log(`  「${t.name}」❌ 发帖失败: ${safeStr(pr.data || pr.raw || pr.error, 120)}`);
       }
-      await new Promise(res => setTimeout(res, gapMs + Math.floor(Math.random() * gapMs * 0.5)));
+      const waitPost = nextGap();
+      log(`  「${t.name}」发帖后等待 ${(waitPost/1000).toFixed(1)} 秒`);
+      await new Promise(res => setTimeout(res, waitPost));
 
       // 3c) 评论：从水贴里随机挑 perTopic 条，每条随机抽文本
       const pool = postIds.slice();
@@ -268,7 +289,9 @@ async function postAndComment(cookieStr, opt = {}) {
           row.comments.push({ mid, text, ok: false, error: err });
           log(`  「${t.name}」❌ 评论 ${mid} 失败: ${err}`);
         }
-        await new Promise(res => setTimeout(res, gapMs + Math.floor(Math.random() * gapMs * 0.5)));
+        const waitCmt = nextGap();
+        log(`  「${t.name}」评论后等待 ${(waitCmt/1000).toFixed(1)} 秒`);
+        await new Promise(res => setTimeout(res, waitCmt));
       }
     }
 
@@ -283,4 +306,4 @@ async function postAndComment(cookieStr, opt = {}) {
   }
 }
 
-module.exports = { postAndComment, pickRandom, matchKeyword, extractSuperTopics, extractPostIds };
+module.exports = { postAndComment, pickRandom, matchKeyword, extractSuperTopics, extractPostIds, makeGapFn };

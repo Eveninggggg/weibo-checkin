@@ -16,7 +16,9 @@
  *   WEIBO_COMMENT_TEXTS    评论文本池，每行一条，随机抽；留空 = 不评论
  *   WEIBO_POST_TOPICS      发帖评论针对的超话白名单（逗号分隔）；留空 = 沿用 WEIBO_KEYWORDS
  *   WEIBO_POST_COMMENT_N   每个超话评论几条（默认 4）
- *   WEIBO_POST_GAP_MS      写操作间隔毫秒（默认 8000，含随机抖动）
+ *   WEIBO_POST_GAP_MIN_MS  写操作间隔下限毫秒（默认 5000）
+ *   WEIBO_POST_GAP_MAX_MS  写操作间隔上限毫秒（默认 15000=15秒，在区间内随机）
+ *   WEIBO_POST_GAP_MS      【兼容旧配置】固定间隔毫秒；新配置优先
  *   说明：文本池两个都配了才会真正执行；只对「梓渝」执行就把 WEIBO_POST_TOPICS 设为「梓渝」。
  *
  * 邮件通知（可选，见 mailer.js）：
@@ -129,7 +131,8 @@ function loadPostConfig(keywords) {
   return {
     enabled, postTexts, commentTexts, topics,
     perTopic: Number(process.env.WEIBO_POST_COMMENT_N || 4),
-    gapMs: Number(process.env.WEIBO_POST_GAP_MS || 8000),
+    gapMinMs: Number(process.env.WEIBO_POST_GAP_MIN_MS || 5000),
+    gapMaxMs: Number(process.env.WEIBO_POST_GAP_MAX_MS || process.env.WEIBO_POST_GAP_MS || 15000),
   };
 }
 
@@ -161,7 +164,7 @@ async function main() {
   const postCfg = loadPostConfig(keywords);
   if (postCfg.enabled) {
     log(`发帖+评论：已启用｜超话白名单：${postCfg.topics.length ? postCfg.topics.join('、') : '（全部关注超话）'}` +
-      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条`);
+      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条｜间隔 ${postCfg.gapMinMs/1000}~${postCfg.gapMaxMs/1000} 秒随机`);
   } else {
     log('发帖+评论：未启用（配置 WEIBO_POST_TEXTS 与 WEIBO_COMMENT_TEXTS 后开启）');
   }
@@ -249,7 +252,8 @@ async function main() {
         postTexts: postCfg.postTexts,
         commentTexts: postCfg.commentTexts,
         perTopic: postCfg.perTopic,
-        gapMs: postCfg.gapMs,
+        gapMinMs: postCfg.gapMinMs,
+        gapMaxMs: postCfg.gapMaxMs,
         log, dryRun: DRY_RUN,
       });
       totalPosts += pr.posts || 0;
