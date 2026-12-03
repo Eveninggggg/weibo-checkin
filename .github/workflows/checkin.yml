@@ -31,8 +31,8 @@ on:
     #    且 MAIL_ALWAYS=0 时重复运行不会发多余邮件，多跑几次完全无害，
     #    哪一次先被调度到，哪一次就完成当天的签到。
     - cron: '7 1 * * *'      # 主：  北京 09:07
-    # cron: '23 2 * * *'     # 备1： 北京 10:23
-    # cron: '41 3 * * *'     # 备2： 北京 11:41
+    - cron: '23 2 * * *'     # 备1： 北京 10:23
+    - cron: '41 3 * * *'     # 备2： 北京 11:41
 
   # 【外部定时触发】用 cron-job.org 等外部服务准点唤起本工作流，
   # 彻底绕开 GitHub 自带调度器的延迟/丢单问题。详见《外部定时触发方案.md》。
@@ -145,6 +145,14 @@ jobs:
           # 都留空则用代码默认值（4000 / 30000）。想关闭设为 0。
           WEIBO_TOPIC_GAP_MS: ${{ secrets.WEIBO_TOPIC_GAP_MS }}
           WEIBO_ACCOUNT_GAP_MS: ${{ secrets.WEIBO_ACCOUNT_GAP_MS }}
+          # ---- 发帖+评论（可选；两个文本池都配了才启用）----
+          #   WEIBO_POST_TEXTS / WEIBO_COMMENT_TEXTS：每行一条，随机抽
+          #   WEIBO_POST_TOPICS：发帖评论针对的超话（如「梓渝」），留空=沿用 WEIBO_KEYWORDS
+          WEIBO_POST_TEXTS: ${{ secrets.WEIBO_POST_TEXTS }}
+          WEIBO_COMMENT_TEXTS: ${{ secrets.WEIBO_COMMENT_TEXTS }}
+          WEIBO_POST_TOPICS: ${{ secrets.WEIBO_POST_TOPICS }}
+          WEIBO_POST_COMMENT_N: ${{ secrets.WEIBO_POST_COMMENT_N }}
+          WEIBO_POST_GAP_MS: ${{ secrets.WEIBO_POST_GAP_MS }}
           # ---- 邮件通知（全部可选；不配置则自动跳过发信）----
           SMTP_HOST: ${{ secrets.SMTP_HOST }}          # 如 smtp.qq.com / smtp.163.com
           SMTP_PORT: ${{ secrets.SMTP_PORT }}          # 465(默认,SSL) 或 587
