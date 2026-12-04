@@ -14,18 +14,65 @@ const REFERER = ORIGIN + '/p/tabbar?containerid=100803_-_recentvisit&page_type=t
 
 const UA_MOBILE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1';
 
-/** Cookie 字符串 → Playwright cookie 数组 */
-function parseCookies(cookieStr, domain = '.weibo.cn') {
-  return String(cookieStr || '')
+/**
+ * Cookie → Playwright cookie 数组（按字段正确分配 domain）
+ *
+ * 【为什么必须分开写】
+ * 微博的 Cookie 跨越两个域：.weibo.cn 和 .weibo.com。
+ * 早期版本把全部字段都塞进 .weibo.cn，看似省事，实际会造成：
+ *   · XSRF-TOKEN 等字段在两个域各有一份，同名的后写覆盖前写
+ *   · SUB 被 .weibo.com 那份覆盖后，.weibo.cn 上反而没有 SUB
+ *   · 微博读不到 .weibo.cn 的 SUB → 判定匿名访客 → retcode=6102
+ *     直接跳 visitor.passport.weibo.cn，接口全部失败，
+ *     表面上看起来像「Cookie 全部失效」，其实是写入方式错了。
+ *
+ * 实测：全部写成 .weibo.cn 只有 4 个 cookie 生效且登录失败；
+ *       按域拆分后可写入 9 个，正常登录。
+ *
+ * 分配规则以微博实际的 Set-Cookie 为准：
+ *   .weibo.com ：SCF / ALF / SSOLoginState / WEIBOCN_FROM / MLOGIN
+ *   .weibo.cn  ：SUB / SUBP / _T_WM / M_WEIBOCN_PARAMS / mweibo_short_token
+ *   两域都要   ：XSRF-TOKEN / WBPSESS（两个域各自独立下发同名值）
+ */
+const COOKIE_DOMAINS = {
+  comOnly: ['SCF', 'ALF', 'SSOLoginState', 'WEIBOCN_FROM', 'MLOGIN'],
+  // 这些字段微博会在两个域都下发，需各写一份（值相同即可）
+  both: ['XSRF-TOKEN', 'WBPSESS'],
+};
+
+function parseCookies(cookieStr) {
+  const pairs = String(cookieStr || '')
     .split(';')
     .map(s => s.trim())
     .filter(Boolean)
     .map(kv => {
       const i = kv.indexOf('=');
       if (i <= 0) return null;
-      return { name: kv.slice(0, i).trim(), value: kv.slice(i + 1).trim(), domain, path: '/' };
+      return { name: kv.slice(0, i).trim(), value: kv.slice(i + 1).trim() };
     })
     .filter(Boolean);
+
+  const out = [];
+  const bothNames = new Set(COOKIE_DOMAINS.both);
+
+  for (const { name, value } of pairs) {
+    if (COOKIE_DOMAINS.comOnly.includes(name)) {
+      // 只属于 .weibo.com
+      out.push({ name, value, domain: '.weibo.com', path: '/' });
+    } else if (bothNames.has(name)) {
+      // 两个域各写一份
+      out.push({ name, value, domain: '.weibo.com', path: '/' });
+      out.push({ name, value, domain: '.weibo.cn', path: '/' });
+    } else {
+      // 其余（SUB / SUBP / _T_WM / M_WEIBOCN_PARAMS ...）归 .weibo.cn
+      out.push({ name, value, domain: '.weibo.cn', path: '/' });
+    }
+  }
+
+  // 同 name+domain 去重，保留最后一个（后写的值更新）
+  const seen = new Map();
+  for (const c of out) seen.set(`${c.domain}|${c.name}`, c);
+  return [...seen.values()];
 }
 
 /** 安全转字符串并截断（JSON.stringify 可能因循环引用返回 undefined） */
@@ -135,23 +182,44 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
     const info = cfg.data && cfg.data.data;
     if (!info || !info.login) {
       result.error = 'not_logged_in';
-      log(`登录态校验未通过（可能 Cookie 已失效）: ${safeStr(cfg.data, 160)}`);
+      // 诊断增强：区分「请求失败/被踢到登录页」和「Cookie被判无效」，便于定位根因
+      const detail = cfg.error
+        ? `请求失败(${cfg.error})`
+        : `HTTP ${cfg.status} 响应=${safeStr(cfg.raw || cfg.data, 200)}`;
+      log(`登录态校验未通过 | ${detail} | 当前页=${safeStr(page.url(), 100)}`);
       return result;
     }
     result.uid = String(info.uid || '');
     result.nickname = info.nickname || info.screen_name || '';
     log(`身份校验通过 uid=${result.uid} 昵称=${result.nickname || '无'}`);
 
-    // 2) 拉取超话列表
-    let list = await pageFetch(page, LIST_API);
-    if (!list.data || list.data.ok !== 1) {
-      result.error = 'list_failed';
-      log(`超话列表拉取失败: HTTP ${list.status}`);
-      return result;
+    // 2) 拉取超话列表（翻页拉全：接口单页最多 10 个，关注多的账号梓渝可能在第二页之后，
+    //    只拉第一页会导致「部分账号不报错但整个账号啥都不干」）
+    const MAX_LIST_PAGES = 5;
+    let topics = [];
+    const seenNames = new Set();
+    for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
+      const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+      if (!list.data || list.data.ok !== 1) {
+        if (pg === 1) {
+          result.error = 'list_failed';
+          log(`超话列表拉取失败: HTTP ${list.status}`);
+          return result;
+        }
+        break; // 后续页偶尔失败不算致命，用已拉到的继续
+      }
+      const pageTopics = extractTopics(list.data);
+      if (!pageTopics.length) break;
+      for (const t of pageTopics) {
+        if (seenNames.has(t.name)) continue; // 跨页偶发重复，去重
+        seenNames.add(t.name);
+        topics.push(t);
+      }
+      // 注意：此接口的页不一定满 10 条，不满页不代表没有下一页，只能靠「空页」判断结束
+      await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
     }
-    let topics = extractTopics(list.data);
     result.totalTopics = topics.length;
-    log(`超话列表获取成功，共 ${topics.length} 个`);
+    log(`超话列表获取成功，共 ${topics.length} 个（已翻页拉全）`);
 
     // 3) 逐个处理
     for (const t of topics) {

@@ -285,6 +285,9 @@ async function main() {
       continue;
     }
     log(`账号「${acc.name}」(uid=${r.uid}) 完成：总${r.totalTopics} 命中${r.matchedTopics} 已签${r.checkedInBefore} 新签${r.newlyCheckedIn} 失败${r.failedCheckin}`);
+    if (r.matchedTopics === 0) {
+      log(`⚠️ 账号「${acc.name}」命中 0 个超话（白名单关键词没匹配到，或该账号没关注目标超话），本账号不会执行任何动作`);
+    }
     for (const t of r.topics) {
       log(`    · ${t.name} → ${t.action}${t.reason ? '（' + t.reason + '）' : ''}`);
     }
@@ -611,6 +614,7 @@ function formatAccountHtml(rows) {
   const badge = (r) => {
     if (r.status === 'expired') return '<span style="color:#cf222e">❌ 已失效</span>';
     if (r.status === 'error') return `<span style="color:#cf222e">❌ ${escapeHtmlLite(r.error || '异常')}</span>`;
+    if (r.status === 'ok' && !r.new && !r.already && !r.fail) return '<span style="color:#bf8700">⚠️ 无动作</span>';
     if (r.fail > 0) return '<span style="color:#bf8700">⚠️ 部分失败</span>';
     return '<span style="color:#1a7f37">✅ 正常</span>';
   };

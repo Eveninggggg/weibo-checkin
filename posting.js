@@ -246,14 +246,30 @@ async function postAndComment(cookieStr, opt = {}) {
     }
     result.uid = String(info.uid || '');
 
-    // 2) 拉关注超话列表，筛出命中白名单的
-    const list = await pageFetch(page, LIST_API);
-    if (!list.data || list.data.ok !== 1) {
-      result.error = 'list_failed';
-      log(`发帖评论：超话列表拉取失败 ${safeStr(list.raw || list.data, 120)}`);
-      return result;
+    // 2) 拉关注超话列表（翻页拉全，单页上限 10 个），筛出命中白名单的
+    const MAX_LIST_PAGES = 5;
+    let allTopics = [];
+    const seenCids = new Set();
+    for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
+      const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+      if (!list.data || list.data.ok !== 1) {
+        if (pg === 1) {
+          result.error = 'list_failed';
+          log(`发帖评论：超话列表拉取失败 ${safeStr(list.raw || list.data, 120)}`);
+          return result;
+        }
+        break;
+      }
+      const pageTopics = extractSuperTopics(list.data);
+      if (!pageTopics.length) break;
+      for (const t of pageTopics) {
+        if (seenCids.has(t.cid)) continue;
+        seenCids.add(t.cid);
+        allTopics.push(t);
+      }
+      // 此接口不满页也可能有下一页，只能靠「空页」判断结束
+      await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
     }
-    const allTopics = extractSuperTopics(list.data);
     const hit = allTopics.filter(t => matchKeyword(t.name, topics));
     log(`发帖评论：关注超话 ${allTopics.length} 个，命中白名单 ${hit.length} 个 [${hit.map(t => t.name).join('、')}]`);
     if (!hit.length) {
