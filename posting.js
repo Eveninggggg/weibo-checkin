@@ -301,7 +301,7 @@ async function postAndComment(cookieStr, opt = {}) {
       log(`  「${t.name}」最新水贴 ${row.waterPosts} 条（每条评论/转发前都会刷新拉最新）`);
 
       if (dryRun) {
-        const demoPost = `#${t.name}[超话]# ${pickRandom(postTexts) || ''}`;
+        const demoPost = `${pickRandom(postTexts) || ''} #${t.name}[超话]#`;
         const demoComments = [];
         for (let i = 0; i < perTopic; i++) {
           const p = await pickFreshPost();
@@ -323,8 +323,8 @@ async function postAndComment(cookieStr, opt = {}) {
         continue;
       }
 
-      // 3b) 发帖：content 必须带 #超话名[超话]# 才会归入该超话
-      const postContent = `#${t.name}[超话]# ${pickRandom(postTexts)}`;
+      // 3b) 发帖：#超话名[超话]# 标必须存在才会归入该超话，放在文案末尾（实测开头/末尾都有效）
+      const postContent = `${pickRandom(postTexts)} #${t.name}[超话]#`;
       const postParams = {
         content: postContent,
         topic_id: `1022:${t.cid}`,
