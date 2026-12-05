@@ -140,6 +140,7 @@ jobs:
           #   WEIBO_ACCOUNT_GAP_MS ：账号与账号之间的间隔（模拟真人逐个操作，最关键）
           # 都留空则用代码默认值（4000 / 30000）。想关闭设为 0。
           WEIBO_TOPIC_GAP_MS: ${{ secrets.WEIBO_TOPIC_GAP_MS }}
+          WEIBO_SIGN_RETRY_N: ${{ secrets.WEIBO_SIGN_RETRY_N }}
           WEIBO_ACCOUNT_GAP_MS: ${{ secrets.WEIBO_ACCOUNT_GAP_MS }}
           # ---- 发帖+评论（可选；两个文本池都配了才启用）----
           #   WEIBO_POST_TEXTS / WEIBO_COMMENT_TEXTS：每行一条，随机抽
