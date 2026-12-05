@@ -1,14 +1,14 @@
 name: 微博超话签到
 
 # 定时策略说明：
-#   GitHub Actions 的 cron 用 UTC 时间。下面配置了 3 个触发点（北京时间 09:07 / 10:23 / 11:41）。
+#   GitHub Actions 的 cron 用 UTC 时间。当前只配 1 个触发点（北京时间 09:07）。
 #   北京时间 = UTC + 8。例如想 08:00 执行 → cron 写 '7 0 * * *'。
 #
-#   ⚠️ 为什么设 3 个触发点：
-#     GitHub 的 schedule 是「尽力而为」，不保证准时。高负载时会延迟数小时，
-#     甚至直接丢弃（无记录、无通知）。实测保活任务计划 11:17，实际 18:25 才跑。
-#     因此一天设 3 次做容错 —— 脚本幂等（已签到的超话自动跳过），
-#     且 MAIL_ALWAYS=0 时重复运行不会发多余邮件，多跑几次完全无害。
+#   ⚠️ 只配 1 个触发点（2026-12-04 定版）：
+#     发帖/评论/转发不幂等 —— 多个触发点全跑的话，账号一天会发多倍帖。
+#     因此只保留 1 个主触发点，每天发 1 帖/评 4 条/转 1 次。
+#     如果 GitHub 当天偶发丢弃调度，可到 Actions 页面手动 Run workflow 补跑
+#     （当天重复触发会再发一轮帖，注意）。想加回备触发点就取消下面注释。
 #
 #   ⚠️ 为什么分钟位不是 0：
 #     整点（:00）是全网 cron 最拥挤的时刻，延迟和丢弃概率最高，错开几分钟更可靠。
@@ -25,14 +25,10 @@ name: 微博超话签到
 #   没配 SMTP 也能正常签到，只是不发邮件（日志里照样打印倒计时表）。
 on:
   schedule:
-    # ⚠️ GitHub 的 schedule 是「尽力而为」，高负载时会延迟数小时甚至直接丢弃。
-    #    实测案例：保活任务计划 11:17 触发，实际 18:25 才跑（延迟 7 小时）。
-    #    因此这里一天设 3 个触发点做容错——脚本幂等（已签到的超话自动跳过），
-    #    且 MAIL_ALWAYS=0 时重复运行不会发多余邮件，多跑几次完全无害，
-    #    哪一次先被调度到，哪一次就完成当天的签到。
+    # 只配 1 个触发点（北京时间 09:07），原因见文件头「定时策略说明」。
     - cron: '7 1 * * *'      # 主：  北京 09:07
-    # cron: '23 2 * * *'     # 备1： 北京 10:23
-    # cron: '41 3 * * *'     # 备2： 北京 11:41
+    # - cron: '23 2 * * *'   # 备1： 北京 10:23（已关闭，想加回就取消注释）
+    # - cron: '41 3 * * *'   # 备2： 北京 11:41（已关闭，想加回就取消注释）
 
   # 【外部定时触发】用 cron-job.org 等外部服务准点唤起本工作流，
   # 彻底绕开 GitHub 自带调度器的延迟/丢单问题。详见《外部定时触发方案.md》。
@@ -151,6 +147,7 @@ jobs:
           WEIBO_POST_TEXTS: ${{ secrets.WEIBO_POST_TEXTS }}
           WEIBO_COMMENT_TEXTS: ${{ secrets.WEIBO_COMMENT_TEXTS }}
           WEIBO_POST_TOPICS: ${{ secrets.WEIBO_POST_TOPICS }}
+          WEIBO_POST_N: ${{ secrets.WEIBO_POST_N }}
           WEIBO_POST_COMMENT_N: ${{ secrets.WEIBO_POST_COMMENT_N }}
           WEIBO_POST_REPOST_N: ${{ secrets.WEIBO_POST_REPOST_N }}
           WEIBO_POST_FILTER_WORDS: ${{ secrets.WEIBO_POST_FILTER_WORDS }}
