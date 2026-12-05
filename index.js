@@ -239,6 +239,7 @@ async function main() {
   const runActivityTasks = actCfg.url ? require('./activity').runActivityTasks : null;
 
   const topicGapMs = Number(process.env.WEIBO_TOPIC_GAP_MS || 4000);
+  const signRetryN = Number(process.env.WEIBO_SIGN_RETRY_N || 2); // 签到失败换签名重试次数，默认2
   // 账号间隔：避免 22 个账号在同一秒内连续签到（这是最明显的机器特征）。
   //   · 单账号内部已有 4 秒超话间隔，但账号与账号之间原来是「零间隔接棒」；
   //   · 默认 30 秒，跑完最后一个账号不等，省时间；
@@ -267,39 +268,60 @@ async function main() {
     }
 
     log(`—— 账号「${acc.name}」开始 ——`);
-    // 【故障隔离①】签到步骤：异常只记录本账号，不影响后续账号
-    let r;
+    // 【故障隔离①】签到步骤：失败/异常只记录本账号，不影响后续步骤或账号。
+    // 只有"Cookie 失效"才全局跳过该账号；其余失败（列表拉取失败/浏览器异常）照常往下跑活动页和发帖。
+    let r = null;
+    let signError = ''; // 签到模块的非 Cookie 失效类错误
     try {
-      r = await checkinAccount(acc.cookie, keywords, { topicGapMs, log, dryRun: DRY_RUN });
+      r = await checkinAccount(acc.cookie, keywords, { topicGapMs, signRetryN, log, dryRun: DRY_RUN });
     } catch (e) {
-      const msg = String((e && e.message) || e);
-      log(`❌ 账号「${acc.name}」签到步骤异常：${msg}（跳过该账号，继续下一个）`);
-      failures.push(`${acc.name}: 签到异常-${msg.slice(0, 80)}`);
-      accountResults.push({ name: acc.name, status: 'error', new: 0, already: 0, fail: 0, error: 'checkin_exception' });
+      signError = '签到异常:' + String((e && e.message) || e).slice(0, 60);
+      log(`❌ 账号「${acc.name}」${signError}（不影响活动页/发帖，继续）`);
+    }
+
+    // 只有明确的 Cookie 失效才全局跳过该账号剩余动作
+    const cookieInvalid = !!(r && (r.error === 'not_logged_in' || r.cookieExpired));
+    if (cookieInvalid) {
+      const why = r.error === 'not_logged_in' ? '身份校验未登录' : '签到中判定失效';
+      log(`⏭️ 账号「${acc.name}」Cookie 失效(${why}) → 跳过该账号全部动作（活动页/发帖），列入需重抓清单`);
+      expiredAccounts.push(acc.name);
+      failures.push(`${acc.name}: Cookie 已过期`);
+      accountResults.push({
+        name: acc.name, status: 'expired',
+        new: r.newlyCheckedIn || 0, already: r.checkedInBefore || 0, fail: 0, error: 'cookie_expired',
+      });
       continue;
     }
-    if (r.error) {
-      log(`账号「${acc.name}」异常：${r.error}`);
-      failures.push(`${acc.name}: ${r.error}`);
-      if (r.error === 'not_logged_in') expiredAccounts.push(acc.name);
-      accountResults.push({ name: acc.name, status: 'error', new: 0, already: 0, fail: 0, error: r.error });
-      continue;
+
+    // 签到模块的非 Cookie 失效错误：只记录失败明细，不跳过发帖
+    if (r && r.error) signError = r.error;
+    if (signError) {
+      log(`⚠️ 账号「${acc.name}」签到未跑通：${signError}（不影响活动页/发帖，继续）`);
+      failures.push(`${acc.name}: 签到-${signError}`);
     }
-    log(`账号「${acc.name}」(uid=${r.uid}) 完成：总${r.totalTopics} 命中${r.matchedTopics} 已签${r.checkedInBefore} 新签${r.newlyCheckedIn} 失败${r.failedCheckin}`);
-    if (r.matchedTopics === 0) {
+
+    // 签到结果统计（r 为 null = 签到崩溃，计数按 0 处理）
+    const signNew = r ? r.newlyCheckedIn : 0;
+    const signAlready = r ? r.checkedInBefore : 0;
+    const signFail = r ? r.failedCheckin : 0;
+    log(`账号「${acc.name}」签到完成：总${r ? r.totalTopics : 0} 命中${r ? r.matchedTopics : 0} 已签${signAlready} 新签${signNew} 失败${signFail}`);
+    if (r && r.matchedTopics === 0) {
       log(`⚠️ 账号「${acc.name}」命中 0 个超话（白名单关键词没匹配到，或该账号没关注目标超话），本账号不会执行任何动作`);
     }
-    for (const t of r.topics) {
-      log(`    · ${t.name} → ${t.action}${t.reason ? '（' + t.reason + '）' : ''}`);
+    if (r) {
+      for (const t of r.topics) {
+        log(`    · ${t.name} → ${t.action}${t.reason ? '（' + t.reason + '）' : ''}`);
+      }
     }
-    totalNew += r.newlyCheckedIn;
-    totalFail += r.failedCheckin;
-    totalAlready += r.checkedInBefore;
+    totalNew += signNew;
+    totalFail += signFail;
+    totalAlready += signAlready;
     accountResults.push({
-      name: acc.name, status: 'ok', new: r.newlyCheckedIn, already: r.checkedInBefore,
-      fail: r.failedCheckin, uid: r.uid,
+      name: acc.name, status: signError ? 'error' : 'ok',
+      new: signNew, already: signAlready, fail: signFail,
+      uid: r ? r.uid : '', ...(signError ? { error: signError } : {}),
     });
-    if (r.failedCheckin > 0) failures.push(`${acc.name}: ${r.failedCheckin} 个超话失败`);
+    if (signFail > 0) failures.push(`${acc.name}: ${signFail} 个超话失败`);
 
     // ===== 活动页任务（独立于签到；失败不影响主流程）=====
     // 【故障隔离②】活动页任何异常（含 require/浏览器崩溃）都不影响签到结果和后续步骤

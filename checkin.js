@@ -144,6 +144,26 @@ async function pageFetch(page, url) {
 }
 
 /**
+ * 判断签到失败是否由 Cookie 失效（登录态丢失）引起。
+ * 只有拿到明确信号才返回 true；请求失败/信号不明一律 false（保守放行，允许重试）。
+ *
+ * 依据两个可靠信号：
+ *   1) 失败响应 errno=6102（访客/未登录）或 msg 含「请登录/未登录」等字样；
+ *   2) /api/config 明确返回 login:false。
+ * 不用 200003 / 100015 判断——它们属于瞬时签名/验证问题，应该重试。
+ */
+async function cookieLooksExpired(page, failResp) {
+  const errno = String((failResp && failResp.data && failResp.data.errno) || '');
+  const msg = String((failResp && failResp.data && failResp.data.msg) || '');
+  if (errno === '6102') return true;
+  if (/请登录|未登录|登录失效|请先登录|重新登录/.test(msg)) return true;
+  const cfg = await pageFetch(page, ORIGIN + '/api/config');
+  const info = cfg.data && cfg.data.data;
+  if (info && typeof info.login !== 'undefined') return !info.login;
+  return false;
+}
+
+/**
  * 单账号签到。返回结果对象（不抛异常）。
  * @param {string} cookieStr 账号 Cookie
  * @param {string[]} includeKeywords 关键词白名单
@@ -151,12 +171,14 @@ async function pageFetch(page, url) {
  */
 async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
   const topicGapMs = Number.isFinite(opt.topicGapMs) ? opt.topicGapMs : 4000;
+  // 签到失败换签名重试次数（默认2，0=不重试）；可配 WEIBO_SIGN_RETRY_N
+  const signRetryN = Number.isFinite(opt.signRetryN) ? Math.max(0, opt.signRetryN) : 2;
   const log = typeof opt.log === 'function' ? opt.log : () => {};
   const dryRun = !!opt.dryRun;
   const result = {
     ok: false, uid: '', nickname: '',
     totalTopics: 0, matchedTopics: 0, checkedInBefore: 0,
-    newlyCheckedIn: 0, failedCheckin: 0, topics: [], error: '',
+    newlyCheckedIn: 0, failedCheckin: 0, topics: [], error: '', cookieExpired: false,
   };
 
   const browser = await chromium.launch({
@@ -239,37 +261,66 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
         continue;
       }
 
-      // 签到（页面上下文）
-      let r = await pageFetch(page, t.scheme.startsWith('http') ? t.scheme : ORIGIN + t.scheme);
+      // 签到（页面上下文）+ 失败换签名重试
+      // 重试策略（2026-12-05 再优化）：
+      //   · 失败先判 Cookie 是否失效——失效就重试也没用，直接跳过该账号剩余动作；
+      //   · 其他失败（100015 签名过期 / 200003 临时验证等）才换签名重试，次数可配 WEIBO_SIGN_RETRY_N。
+      // 换签名会重拉全量列表（翻页），确保第二页之后的超话也能拿到新签名。
+      const signUrl = (scheme) => scheme && scheme.startsWith('http') ? scheme : ORIGIN + scheme;
+      let r = await pageFetch(page, signUrl(t.scheme));
+      let retried = 0;
+
+      // 首次失败：先确认是不是 Cookie 失效
+      if (!(r.data && r.data.ok === 1) && await cookieLooksExpired(page, r)) {
+        result.cookieExpired = true;
+        const msg = (r.data && (r.data.msg || r.data.errno || r.data.ok)) || r.error || `HTTP ${r.status}`;
+        result.failedCheckin += 1;
+        result.topics.push({ name: t.name, level: t.level, action: 'Cookie失效-跳过', reason: String(msg) });
+        log(`「${t.name}」⏭️ 签到失败且判定 Cookie 已失效，跳过重试（重试也没用）`);
+        break; // 停止本账号剩余超话，交由上层跳过发帖/活动页
+      }
+
+      while (!(r.data && r.data.ok === 1) && retried < signRetryN) {
+        retried += 1;
+        const errno = String((r.data && r.data.errno) || '');
+        log(`「${t.name}」签到失败(errno=${errno})，第 ${retried}/${signRetryN} 次换签名重试…`);
+        // 重拉全量关注列表（翻页），取该超话最新签名
+        let freshTopic = null;
+        const seenFresh = new Set();
+        for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
+          const fresh = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+          if (!fresh.data || fresh.data.ok !== 1) break;
+          const fts = extractTopics(fresh.data);
+          if (!fts.length) break;
+          const hit = fts.find(x => x.name === t.name && x.canCheckin);
+          if (hit) { freshTopic = hit; break; }
+          for (const x of fts) seenFresh.add(x.name);
+          await new Promise(res => setTimeout(res, 500 + Math.random() * 400));
+        }
+        const useScheme = freshTopic && freshTopic.canCheckin && freshTopic.scheme ? freshTopic.scheme : t.scheme;
+        await new Promise(res => setTimeout(res, 1200 * retried + Math.random() * 800));
+        r = await pageFetch(page, signUrl(useScheme));
+        // 重试后仍失败：再确认一次，若中途失效则不再继续重试
+        if (!(r.data && r.data.ok === 1) && await cookieLooksExpired(page, r)) {
+          result.cookieExpired = true;
+          const msg = (r.data && (r.data.msg || r.data.errno || r.data.ok)) || r.error || `HTTP ${r.status}`;
+          result.failedCheckin += 1;
+          result.topics.push({ name: t.name, level: t.level, action: 'Cookie失效-跳过', reason: String(msg) });
+          log(`「${t.name}」⏭️ 重试中检测到 Cookie 已失效，停止后续重试`);
+          break;
+        }
+      }
+      if (result.cookieExpired) break; // 整个账号终止，避免对后续超话做无用请求
+
       if (r.data && r.data.ok === 1) {
         result.newlyCheckedIn += 1;
-        result.topics.push({ name: t.name, level: t.level, action: '签到成功' });
-        log(`「${t.name}」✅ 签到成功`);
+        result.topics.push({ name: t.name, level: t.level, action: retried ? `签到成功(重试${retried}次)` : '签到成功' });
+        log(`「${t.name}」✅ 签到成功${retried ? `（重试 ${retried} 次后成功）` : ''}`);
       } else {
-        const errno = String((r.data && r.data.errno) || '');
-        // sign 过期自救：重新拉列表换新 sign 重试一次
-        if (errno === '100015') {
-          log(`「${t.name}」遇 100015，重拉列表换新签名后重试…`);
-          const fresh = await pageFetch(page, LIST_API);
-          const freshTopics = extractTopics(fresh.data || {});
-          const ft = freshTopics.find(x => x.name === t.name);
-          if (ft && ft.canCheckin && ft.scheme && ft.scheme !== t.scheme) {
-            await new Promise(res => setTimeout(res, 800 + Math.random() * 500));
-            const r2 = await pageFetch(page, ft.scheme.startsWith('http') ? ft.scheme : ORIGIN + ft.scheme);
-            if (r2.data && r2.data.ok === 1) {
-              result.newlyCheckedIn += 1;
-              result.topics.push({ name: t.name, level: t.level, action: '签到成功(换签名重试)' });
-              log(`「${t.name}」✅ 重试成功`);
-              r = r2;
-            } else { r = r2; }
-          }
-        }
-        if (!(r.data && r.data.ok === 1)) {
-          result.failedCheckin += 1;
-          const msg = (r.data && (r.data.msg || r.data.errno || r.data.ok)) || r.error || `HTTP ${r.status}`;
-          result.topics.push({ name: t.name, level: t.level, action: '签到失败', reason: String(msg) });
-          log(`「${t.name}」❌ 签到失败: ${safeStr(r.data || r, 160)}`);
-        }
+        result.failedCheckin += 1;
+        const msg = (r.data && (r.data.msg || r.data.errno || r.data.ok)) || r.error || `HTTP ${r.status}`;
+        result.topics.push({ name: t.name, level: t.level, action: '签到失败', reason: String(msg) });
+        log(`「${t.name}」❌ 签到失败（已重试 ${retried} 次）: ${safeStr(r.data || r, 160)}`);
       }
       // 超话间隔（含随机抖动，降低机器特征）
       await new Promise(res => setTimeout(res, topicGapMs + Math.random() * 2000));
