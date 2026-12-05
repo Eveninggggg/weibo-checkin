@@ -178,6 +178,7 @@ function filterPosts(posts, words) {
  *   topics: string[]        白名单超话关键词（空=全部关注超话）
  *   postTexts: string[]     发帖文本池
  *   commentTexts: string[]  评论文本池
+ *   postN: number           每个超话发几帖（默认1，0=不发帖）
  *   perTopic: number        每个超话评论几条（默认4）
  *   repostN: number         每个超话转发几条（默认2，0=不转发）
  *   filterWords: string[]   帖子筛选关键词：只挑文本含任一关键词的帖子（空=不筛选）
@@ -196,6 +197,7 @@ async function postAndComment(cookieStr, opt = {}) {
   const topics = opt.topics || [];
   const postTexts = opt.postTexts || [];
   const commentTexts = opt.commentTexts || [];
+  const postN = Number.isFinite(opt.postN) ? Math.max(0, opt.postN) : 1;
   const perTopic = Number.isFinite(opt.perTopic) ? opt.perTopic : 4;
   const repostN = Number.isFinite(opt.repostN) ? Math.max(0, opt.repostN) : 2;
   const filterWords = Array.isArray(opt.filterWords) ? opt.filterWords : [];
@@ -205,6 +207,7 @@ async function postAndComment(cookieStr, opt = {}) {
   const gapMaxMs = Number.isFinite(opt.gapMaxMs) ? opt.gapMaxMs : 15000;
   const nextGap = makeGapFn({ gapMinMs, gapMaxMs });
   log(`发帖评论：写操作间隔在 ${(gapMinMs/1000).toFixed(0)}~${(gapMaxMs/1000).toFixed(0)} 秒内随机` +
+    (postN ? `｜每超话发 ${postN} 帖` : '｜不发帖') +
     (repostN ? `｜每超话转发 ${repostN} 条` : '｜不转发') +
     (filterWords.filter(Boolean).length ? `｜只挑含 [${filterWords.join('、')}] 的帖子` : '｜不筛选帖子') +
     (commentFixed ? `｜评论固定词「${commentFixed}」` : '') +
@@ -317,7 +320,10 @@ async function postAndComment(cookieStr, opt = {}) {
       log(`  「${t.name}」最新水贴 ${row.waterPosts} 条（每条评论/转发前都会刷新拉最新）`);
 
       if (dryRun) {
-        const demoPost = `${pickRandom(postTexts) || ''} #${t.name}[超话]#`;
+        const demoPosts = [];
+        for (let i = 0; i < postN; i++) {
+          demoPosts.push(`${pickRandom(postTexts) || ''} #${t.name}[超话]#`);
+        }
         const demoComments = [];
         for (let i = 0; i < perTopic; i++) {
           const p = await pickFreshPost();
@@ -330,37 +336,40 @@ async function postAndComment(cookieStr, opt = {}) {
           if (!p) break;
           demoReposts.push({ id: p.id, text: composeText(repostFixed, pickRandom(commentTexts)) });
         }
-        row.post = { text: demoPost, skipped: 'dry-run' };
+        if (demoPosts.length) row.post = { text: demoPosts[demoPosts.length - 1], skipped: 'dry-run', count: demoPosts.length };
         row.comments = demoComments.map(c => ({ mid: c.id, text: c.text, skipped: 'dry-run' }));
         row.reposts = demoReposts.map(c => ({ mid: c.id, text: c.text, skipped: 'dry-run' }));
-        log(`  「${t.name}」DRY-RUN 将发帖: ${demoPost.slice(0, 60)}`);
+        log(`  「${t.name}」DRY-RUN 将发帖 ${demoPosts.length} 条: ${demoPosts.map(x => x.slice(0, 30)).join(' / ')}`);
         log(`  「${t.name}」DRY-RUN 将评论 ${demoComments.length} 条: ${demoComments.map(x => x.text.slice(0, 25)).join(' / ')}`);
         if (repostN) log(`  「${t.name}」DRY-RUN 将转发 ${demoReposts.length} 条: ${demoReposts.map(x => x.text.slice(0, 25)).join(' / ')}`);
         continue;
       }
 
       // 3b) 发帖：#超话名[超话]# 标必须存在才会归入该超话，放在文案末尾（实测开头/末尾都有效）
-      const postContent = `${pickRandom(postTexts)} #${t.name}[超话]#`;
-      const postParams = {
-        content: postContent,
-        topic_id: `1022:${t.cid}`,
-        containerid: `230283${t.cid.replace(/^100808/, '')}`,
-        visible: '0', // 0=公开；如需仅自己可见改 1
-      };
-      const pr = await pagePost(page, ORIGIN + '/api/statuses/update', postParams);
-      if (pr.data && pr.data.ok === 1) {
-        result.posts += 1;
-        row.post = { text: postContent, id: String((pr.data.data || {}).id || ''), ok: true };
-        log(`  「${t.name}」✅ 发帖成功`);
-      } else {
-        result.failed += 1;
-        row.post = { text: postContent, ok: false, error: safeStr(pr.data || pr.raw || pr.error, 120) };
-        row.error = 'post_failed';
-        log(`  「${t.name}」❌ 发帖失败: ${safeStr(pr.data || pr.raw || pr.error, 120)}`);
+      //     每超话发 postN 帖（WEIBO_POST_N 可配），每条之间也走随机间隔
+      for (let pi = 0; pi < postN; pi++) {
+        const postContent = `${pickRandom(postTexts)} #${t.name}[超话]#`;
+        const postParams = {
+          content: postContent,
+          topic_id: `1022:${t.cid}`,
+          containerid: `230283${t.cid.replace(/^100808/, '')}`,
+          visible: '0', // 0=公开；如需仅自己可见改 1
+        };
+        const pr = await pagePost(page, ORIGIN + '/api/statuses/update', postParams);
+        if (pr.data && pr.data.ok === 1) {
+          result.posts += 1;
+          row.post = { text: postContent, id: String((pr.data.data || {}).id || ''), ok: true, count: (row.post && row.post.count ? row.post.count : 0) + 1 };
+          log(`  「${t.name}」✅ 发帖成功 (${pi + 1}/${postN})`);
+        } else {
+          result.failed += 1;
+          row.post = { text: postContent, ok: false, error: safeStr(pr.data || pr.raw || pr.error, 120) };
+          row.error = 'post_failed';
+          log(`  「${t.name}」❌ 发帖失败 (${pi + 1}/${postN}): ${safeStr(pr.data || pr.raw || pr.error, 120)}`);
+        }
+        const waitPost = nextGap();
+        log(`  「${t.name}」发帖后等待 ${(waitPost/1000).toFixed(1)} 秒`);
+        await new Promise(res => setTimeout(res, waitPost));
       }
-      const waitPost = nextGap();
-      log(`  「${t.name}」发帖后等待 ${(waitPost/1000).toFixed(1)} 秒`);
-      await new Promise(res => setTimeout(res, waitPost));
 
       // 3c) 评论：每条前都刷新拉最新帖，内容 = 评论固定词 + 随机文本
       for (let i = 0; i < perTopic; i++) {

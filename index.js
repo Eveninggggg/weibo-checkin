@@ -147,6 +147,7 @@ function loadPostConfig(keywords) {
     : [];
   return {
     enabled, postTexts, commentTexts, topics,
+    postN: Number(process.env.WEIBO_POST_N || 1),
     perTopic: Number(process.env.WEIBO_POST_COMMENT_N || 4),
     repostN: Number(process.env.WEIBO_POST_REPOST_N || 2),
     filterWords,
@@ -203,7 +204,7 @@ async function main() {
   }
   if (postCfg.enabled) {
     log(`发帖+评论：已启用｜超话白名单：${postCfg.topics.length ? postCfg.topics.join('、') : '（全部关注超话）'}` +
-      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话评论 ${postCfg.perTopic} 条｜每超话转发 ${postCfg.repostN} 条` +
+      `｜发帖文本 ${postCfg.postTexts.length} 条｜评论文本 ${postCfg.commentTexts.length} 条｜每超话发 ${postCfg.postN} 帖｜每超话评论 ${postCfg.perTopic} 条｜每超话转发 ${postCfg.repostN} 条` +
       (postCfg.filterWords.length ? `｜只挑含 [${postCfg.filterWords.join('、')}] 的帖子` : '｜不筛选帖子') +
       `｜间隔 ${postCfg.gapMinMs/1000}~${postCfg.gapMaxMs/1000} 秒随机`);
   } else {
@@ -337,6 +338,7 @@ async function main() {
           topics: postCfg.topics,
           postTexts: postCfg.postTexts,
           commentTexts: postCfg.commentTexts,
+          postN: postCfg.postN,
           perTopic: postCfg.perTopic,
           repostN: postCfg.repostN,
           filterWords: postCfg.filterWords,
