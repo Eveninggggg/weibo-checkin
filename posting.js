@@ -60,12 +60,20 @@ function makeGapFn(opt = {}) {
   return () => base + Math.floor(Math.random() * base * 0.5);
 }
 
-/** 关键词匹配：空列表=全匹配；支持 | 或 , 分隔的「或」组（与 checkin.js 一致） */
+/**
+ * 关键词匹配：默认【精确匹配】，空列表=全匹配；支持 | 或 , 分隔的「或」组（与 checkin.js 一致）。
+ * 精确匹配避免「梓渝」误命中「梓渝的周边中转站」这类名字带关键词、
+ * 但实际没关注的推荐超话（followsuper 接口会混入推荐项）。
+ * 若确实想模糊包含，词前加 * 前缀，如 *梓渝。
+ */
 function matchKeyword(name, keywords) {
   const list = (keywords || []).map(s => String(s).trim()).filter(Boolean);
   if (!list.length) return true;
-  const n = String(name || '');
-  return list.some(k => k.split(/[|,]|\s+/).map(x => x.trim()).filter(Boolean).some(a => n.includes(a)));
+  const n = String(name || '').trim();
+  return list.some(k => k.split(/[|,]|\s+/).map(x => x.trim()).filter(Boolean).some(a => {
+    if (a.startsWith('*')) return n.includes(a.slice(1)); // 显式模糊
+    return n === a;                                       // 默认精确
+  }));
 }
 
 /** 页面上下文 GET（等价真人浏览） */

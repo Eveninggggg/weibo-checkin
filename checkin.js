@@ -85,15 +85,20 @@ function safeStr(v, max) {
   }
 }
 
-/** 关键词匹配（与插件一致：空=全部；支持 | 或 , 分隔的「或」组） */
+/**
+ * 关键词匹配：默认【精确匹配】，空列表=全部；支持 | 或 , 分隔的「或」组。
+ * 精确匹配避免「梓渝」误命中「梓渝的周边中转站」这类名字带关键词、
+ * 但实际没关注的推荐超话（followsuper 接口会混入推荐项）。
+ * 若确实想模糊包含，词前加 * 前缀，如 *梓渝。
+ */
 function matchKeyword(topicName, includeKeywords) {
   const list = (includeKeywords || []).map(s => String(s).trim()).filter(Boolean);
   if (!list.length) return true;
-  const name = String(topicName || '');
-  return list.some(k => {
-    const alts = k.split(/[|,]|\s+/).map(x => x.trim()).filter(Boolean);
-    return alts.some(a => name.indexOf(a) !== -1);
-  });
+  const name = String(topicName || '').trim();
+  return list.some(k => k.split(/[|,]|\s+/).map(x => x.trim()).filter(Boolean).some(a => {
+    if (a.startsWith('*')) return name.includes(a.slice(1)); // 显式模糊
+    return name === a;                                       // 默认精确
+  }));
 }
 
 /** 从超话列表响应中提取 [{ name, level, canCheckin, scheme }] */
