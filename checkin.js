@@ -106,21 +106,43 @@ function extractTopics(data) {
   const out = [];
   const cards = (data && data.data && data.data.cards) || [];
   for (const card of cards) {
-    for (const item of (card.card_group || [])) {
-      if (!item || !item.title_sub || !item.buttons) continue;
+    // 超话通常在 card.card_group；兼容 card 本身就是一个超话项
+    const items = [];
+    if (Array.isArray(card.card_group)) items.push(...card.card_group);
+    if (card.title_sub) items.push(card);
+    for (const item of items) {
+      // 【修复】旧版要求 item.buttons 存在，否则整条丢弃——梓渝若没 buttons 就被静默漏掉。
+      // 现在只要 title_sub 就保留，buttons 缺失时按"待确认"处理而非丢弃。
+      if (!item || !item.title_sub) continue;
       let canCheckin = false;
       let scheme = '';
       let status = '未知';
-      for (const btn of item.buttons) {
-        const nm = (btn && btn.name) || '';
+      const btns = Array.isArray(item.buttons) ? item.buttons : [];
+      for (const btn of btns) {
+        // 兼容按钮文案可能在 name / title / text 字段
+        const nm = String((btn && (btn.name || btn.title || btn.text)) || '');
         if (nm === '签到' || (nm.indexOf('签到') !== -1 && nm.indexOf('已') === -1)) {
-          canCheckin = true; scheme = btn.scheme || ''; status = '可签到'; break;
+          canCheckin = true;
+          scheme = (btn && (btn.scheme || btn.url)) || '';
+          status = '可签到';
+          break;
         }
         if (nm.indexOf('已签') !== -1 || ['今日已签', '明日再来'].indexOf(nm) !== -1) {
           status = '已签到'; break;
         }
       }
-      out.push({ name: item.title_sub, level: item.desc1 || '', canCheckin, scheme, status });
+      // 没有 buttons：尝试从 item 自身的 scheme 找签到入口（保底）
+      // 兼容标准 containerid= 和 URL 编码 containerid%3D 两种格式
+      if (!canCheckin && status === '未知' && item.scheme) {
+        const s = String(item.scheme);
+        if (/containerid(%3D|=)100808\d+/i.test(s)) {
+          canCheckin = true; scheme = s; status = '可签到(保底)';
+        }
+      }
+      out.push({
+        name: item.title_sub, level: item.desc1 || '', canCheckin, scheme, status,
+        buttons: btns.map(b => String((b && (b.name || b.title || b.text)) || '')).filter(Boolean),
+      });
     }
   }
   return out;
@@ -183,6 +205,10 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
   // 仍为空才标记 listEmpty=true，交给上层做整轮兜底。
   const listRetryN = Number.isFinite(opt.listRetryN) ? Math.max(0, opt.listRetryN) : 3;
   const listRetryGapMs = Number.isFinite(opt.listRetryGapMs) ? Math.max(0, opt.listRetryGapMs) : 2500;
+  // 关注列表最大翻页数：接口单页约 10 个，关注很多超话时目标可能排在很后面。
+  // 旧版写死 5 页（约 50 个）导致"关注太多→目标超话在第 5 页之后→没识别到→假无动作"。
+  // 默认 20 页（约 200 个超话）基本够用，可配 WEIBO_LIST_MAX_PAGES。
+  const listMaxPages = Number.isFinite(opt.listMaxPages) ? Math.max(1, opt.listMaxPages) : 20;
   const log = typeof opt.log === 'function' ? opt.log : () => {};
   const dryRun = !!opt.dryRun;
   const result = {
@@ -231,25 +257,41 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
     // 【空列表修复】微博接口偶发返回 ok:1 但 cards=[]（限流/风控/抽风），
     // 原逻辑直接 break 当成「没关注任何超话」→ 静默显示「无动作」。
     // 现在：空列表当场重试 listRetryN 次（带递增间隔），仍为空才标记 listEmpty=true。
-    const MAX_LIST_PAGES = 5;
+    const MAX_LIST_PAGES = listMaxPages;
     const fetchTopicsOnce = async () => {
       let topics = [];
       const seenNames = new Set();
       let hardFail = false;
+      // 【关键修复】followsuper 接口的翻页游标是 since_id，不是 page！
+      // 旧版用 &page=N 翻页，该接口根本不认 page，每页都返回第一页的同样 10 个超话，
+      // 导致关注超过 10 个、目标超话排在第 11 个之后时永远拉不到 → 假"无动作"。
+      // 正确做法：从 data.cardlistInfo.since_id 取下一页游标，直到它为空。
+      let sinceId = '';
+      let emptyStreak = 0; // 连续空页计数：容忍偶发空页，避免提前截断
       for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
-        const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+        const url = LIST_API + (sinceId ? '&since_id=' + encodeURIComponent(sinceId) : '');
+        const list = await pageFetch(page, url);
         if (!list.data || list.data.ok !== 1) {
           if (pg === 1) { hardFail = true; log(`超话列表拉取失败: HTTP ${list.status}`); }
           break; // 后续页偶尔失败不算致命，用已拉到的继续
         }
         const pageTopics = extractTopics(list.data);
-        if (!pageTopics.length) break;
         for (const t of pageTopics) {
           if (seenNames.has(t.name)) continue; // 跨页偶发重复，去重
           seenNames.add(t.name);
           topics.push(t);
         }
-        // 注意：此接口的页不一定满 10 条，不满页不代表没有下一页，只能靠「空页」判断结束
+        // 取下一页游标；为空 = 真的到底了
+        const nextSince = String((list.data.data && list.data.data.cardlistInfo && list.data.data.cardlistInfo.since_id) || '');
+        if (!nextSince) break;
+        if (nextSince === sinceId) break; // 游标没变，防止死循环
+        sinceId = nextSince;
+        if (!pageTopics.length) {
+          emptyStreak += 1;
+          if (emptyStreak >= 2) break; // 连续空页才放弃
+        } else {
+          emptyStreak = 0;
+        }
         await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
       }
       return { topics, hardFail };
@@ -280,10 +322,18 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
     }
     result.totalTopics = topics.length;
     log(`超话列表获取成功，共 ${topics.length} 个（已翻页拉全）${result.listEmptyRetries ? `（当场重试 ${result.listEmptyRetries} 次后成功）` : ''}`);
+    // 【诊断日志】把实际拉到的全部超话名 + 白名单打出来，一键核对"为什么没命中白名单"
+    log(`签到·诊断：本次拉到关注超话 → [${topics.map(t => t.name).join('、')}]`);
+    log(`签到·诊断：白名单关键词 = [${includeKeywords.join('、') || '（空=全部超话）'}]`);
 
     // 3) 逐个处理
     for (const t of topics) {
-      if (!matchKeyword(t.name, includeKeywords)) continue;
+      const matched = matchKeyword(t.name, includeKeywords);
+      // 【诊断日志】命中白名单的超话单独打印状态，一眼看清"为什么没签到"
+      if (matched) {
+        log(`签到·诊断：命中超话「${t.name}」→ 状态=${t.status} 可签到=${t.canCheckin} scheme=${t.scheme ? '有' : '无'} 按钮=[${(t.buttons || []).join('|')}]`);
+      }
+      if (!matched) continue;
       result.matchedTopics += 1;
 
       if (!t.canCheckin) {
@@ -322,17 +372,20 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
         retried += 1;
         const errno = String((r.data && r.data.errno) || '');
         log(`「${t.name}」签到失败(errno=${errno})，第 ${retried}/${signRetryN} 次换签名重试…`);
-        // 重拉全量关注列表（翻页），取该超话最新签名
+        // 重拉全量关注列表（用 since_id 游标翻页），取该超话最新签名
         let freshTopic = null;
         const seenFresh = new Set();
+        let freshSince = '';
         for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
-          const fresh = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+          const fresh = await pageFetch(page, LIST_API + (freshSince ? '&since_id=' + encodeURIComponent(freshSince) : ''));
           if (!fresh.data || fresh.data.ok !== 1) break;
           const fts = extractTopics(fresh.data);
-          if (!fts.length) break;
           const hit = fts.find(x => x.name === t.name && x.canCheckin);
           if (hit) { freshTopic = hit; break; }
           for (const x of fts) seenFresh.add(x.name);
+          const nextSince = String((fresh.data.data && fresh.data.data.cardlistInfo && fresh.data.data.cardlistInfo.since_id) || '');
+          if (!nextSince || nextSince === freshSince) break;
+          freshSince = nextSince;
           await new Promise(res => setTimeout(res, 500 + Math.random() * 400));
         }
         const useScheme = freshTopic && freshTopic.canCheckin && freshTopic.scheme ? freshTopic.scheme : t.scheme;

@@ -274,6 +274,9 @@ async function main() {
   // 列表为空当场重试次数/间隔（WEIBO_LIST_RETRY_N / WEIBO_LIST_RETRY_GAP_MS）
   const listRetryN = Number(process.env.WEIBO_LIST_RETRY_N || 3);
   const listRetryGapMs = Number(process.env.WEIBO_LIST_RETRY_GAP_MS || 2500);
+  // 关注列表最大翻页数：关注超话多时目标可能排在很后面，旧版写死 5 页（约50个）导致漏拉。
+  // 默认 20 页（约 200 个超话），可配 WEIBO_LIST_MAX_PAGES。
+  const listMaxPages = Number(process.env.WEIBO_LIST_MAX_PAGES || 20);
   // 账号间隔：避免 22 个账号在同一秒内连续签到（这是最明显的机器特征）。
   //   · 单账号内部已有 4 秒超话间隔，但账号与账号之间原来是「零间隔接棒」；
   //   · 默认 30 秒，跑完最后一个账号不等，省时间；
@@ -281,7 +284,7 @@ async function main() {
   const accountGapMs = Number(process.env.WEIBO_ACCOUNT_GAP_MS || 30000);
 
   // 主循环与兜底共用的模块参数（只差 dryRun），避免两处参数漂移
-  const baseCheckinOpts = { topicGapMs, signRetryN, listRetryN, listRetryGapMs, log };
+  const baseCheckinOpts = { topicGapMs, signRetryN, listRetryN, listRetryGapMs, listMaxPages, log };
   const basePostOpts = {
     topics: postCfg.topics, postTexts: postCfg.postTexts, commentTexts: postCfg.commentTexts,
     postN: postCfg.postN, perTopic: postCfg.perTopic, repostN: postCfg.repostN,
@@ -417,7 +420,7 @@ async function main() {
       let pr;
       try {
         pr = await postAndComment(acc.cookie, {
-          ...basePostOpts, listRetryN, listRetryGapMs, log, dryRun: DRY_RUN,
+          ...basePostOpts, listRetryN, listRetryGapMs, listMaxPages, log, dryRun: DRY_RUN,
         });
       } catch (e) {
         pr = { posts: 0, comments: 0, reposts: 0, failed: 0, listEmpty: false, error: String((e && e.message) || e).slice(0, 120) };
@@ -525,7 +528,7 @@ async function main() {
         } else if (rr && !rr.listEmpty && rr.totalTopics > 0 && rr.matchedTopics === 0) {
           // 列表拉到了但白名单没匹配到：真·没关注目标超话，不是接口故障，兜底也无能为力，
           // 不误报成"兜底失败"，保留普通"无动作"即可。
-          log(`「${acc.name}」签到兜底后列表正常(${rr.totalTopics}个)但未匹配白名单 → 该号确实没关注目标超话，不算失败`);
+          log(`「${acc.name}」签到兜底后列表正常(${rr.totalTopics}个)但按精确匹配未命中白名单 → 请对照上方「签到·诊断」里拉到的超话名与白名单关键词核对（可能是超话名与白名单不完全一致，或白名单填错）；不算失败`);
         } else {
           const why = rr ? (rr.error || '仍为空') : '异常';
           ar.signFallbackFinal = true;
@@ -544,7 +547,7 @@ async function main() {
         await new Promise(res => setTimeout(res, 1500 + Math.floor(Math.random() * 1500))); // 签到与发帖之间留间隔
         let pr = null;
         try {
-          pr = await postAndComment(acc.cookie, { ...basePostOpts, listRetryN, listRetryGapMs, log, dryRun: false });
+          pr = await postAndComment(acc.cookie, { ...basePostOpts, listRetryN, listRetryGapMs, listMaxPages, log, dryRun: false });
         } catch (e) {
           log(`❌ 「${acc.name}」发帖兜底异常：${String((e && e.message) || e).slice(0, 80)}`);
         }
