@@ -120,6 +120,29 @@ function loadAccounts() {
   return [];
 }
 
+/**
+ * Fisher-Yates 洗牌：原地随机打乱账号顺序，每次进程运行都不同。
+ * 目的：避免每天按固定顺序执行被微博识别为机器特征。用 crypto 真随机源替代 Math.random，
+ * 保证同一秒内启动的多次运行也不会拿到相同顺序。
+ */
+function shuffleAccounts(arr) {
+  const a = arr.slice();
+  let usedCrypto = false;
+  let next = () => Math.random();
+  try {
+    const crypto = require('crypto');
+    if (crypto && typeof crypto.randomInt === 'function') {
+      next = (n) => crypto.randomInt(n);
+      usedCrypto = true;
+    }
+  } catch (e) { /* 无 crypto 时退回 Math.random */ }
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = usedCrypto ? next(i + 1) : Math.floor(next() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
 function loadKeywords() {
   const s = (process.env.WEIBO_KEYWORDS || '').trim();
   if (!s) return [];
@@ -179,7 +202,15 @@ async function main() {
     log('邮件通知：未配置（如需开启，请设置 SMTP_HOST/SMTP_USER/SMTP_PASS）');
   }
 
-  const accounts = loadAccounts();
+  let accounts = loadAccounts();
+  // 账号执行顺序随机化（默认开启）：避免每天固定顺序被风控识别。
+  // 设 WEIBO_SHUFFLE_ACCOUNTS=0 可关闭，恢复按配置里的原始顺序执行。
+  if (accounts.length > 1 && process.env.WEIBO_SHUFFLE_ACCOUNTS !== '0') {
+    accounts = shuffleAccounts(accounts);
+    log(`🔀 账号顺序已随机打乱（本次执行顺序：${accounts.map(a => a.name).join(' → ')}）`);
+  } else if (process.env.WEIBO_SHUFFLE_ACCOUNTS === '0') {
+    log('账号顺序：按配置原始顺序执行（WEIBO_SHUFFLE_ACCOUNTS=0，已关闭随机）');
+  }
   if (!accounts.length) {
     log('❌ 未找到任何账号。请配置 WEIBO_ACCOUNTS（JSON）或 WEIBO_ACCOUNT_N 环境变量。');
     if (mailConfigured()) {
@@ -240,11 +271,23 @@ async function main() {
 
   const topicGapMs = Number(process.env.WEIBO_TOPIC_GAP_MS || 4000);
   const signRetryN = Number(process.env.WEIBO_SIGN_RETRY_N || 2); // 签到失败换签名重试次数，默认2
+  // 列表为空当场重试次数/间隔（WEIBO_LIST_RETRY_N / WEIBO_LIST_RETRY_GAP_MS）
+  const listRetryN = Number(process.env.WEIBO_LIST_RETRY_N || 3);
+  const listRetryGapMs = Number(process.env.WEIBO_LIST_RETRY_GAP_MS || 2500);
   // 账号间隔：避免 22 个账号在同一秒内连续签到（这是最明显的机器特征）。
   //   · 单账号内部已有 4 秒超话间隔，但账号与账号之间原来是「零间隔接棒」；
   //   · 默认 30 秒，跑完最后一个账号不等，省时间；
   //   · 设 0 可关闭（例如本地调试）。
   const accountGapMs = Number(process.env.WEIBO_ACCOUNT_GAP_MS || 30000);
+
+  // 主循环与兜底共用的模块参数（只差 dryRun），避免两处参数漂移
+  const baseCheckinOpts = { topicGapMs, signRetryN, listRetryN, listRetryGapMs, log };
+  const basePostOpts = {
+    topics: postCfg.topics, postTexts: postCfg.postTexts, commentTexts: postCfg.commentTexts,
+    postN: postCfg.postN, perTopic: postCfg.perTopic, repostN: postCfg.repostN,
+    filterWords: postCfg.filterWords, commentFixed: postCfg.commentFixed, repostFixed: postCfg.repostFixed,
+    gapMinMs: postCfg.gapMinMs, gapMaxMs: postCfg.gapMaxMs,
+  };
 
   let totalNew = 0, totalFail = 0, totalAlready = 0;
   let totalPosts = 0, totalComments = 0, totalReposts = 0, totalPostFail = 0;
@@ -252,6 +295,9 @@ async function main() {
   const failures = [];
   const expiredAccounts = [];
   const accountResults = [];
+  // 存在「空动作模块」的账号队列：签到空 / 发帖空（含评论/转发）。整轮跑完后集中兜底，
+  // 只重跑"一个动作都没做成"的模块——既覆盖你说的「签到+转发+发帖全为空」场景，又不会重复发帖。
+  const fallbackAccounts = [];
 
   for (let i = 0; i < accounts.length; i++) {
     const acc = accounts[i];
@@ -268,12 +314,15 @@ async function main() {
     }
 
     log(`—— 账号「${acc.name}」开始 ——`);
+    // 本账号的「空动作」登记：签到/发帖任一模块啥都没做成，整轮结束后集中兜底。
+    // 只有当模块确实零成功（不含 no_texts 配置问题）才登记，保证兜底重跑不会重复发帖。
+    const acctState = { signEmpty: false, postEmpty: false };
     // 【故障隔离①】签到步骤：失败/异常只记录本账号，不影响后续步骤或账号。
     // 只有"Cookie 失效"才全局跳过该账号；其余失败（列表拉取失败/浏览器异常）照常往下跑活动页和发帖。
     let r = null;
     let signError = ''; // 签到模块的非 Cookie 失效类错误
     try {
-      r = await checkinAccount(acc.cookie, keywords, { topicGapMs, signRetryN, log, dryRun: DRY_RUN });
+      r = await checkinAccount(acc.cookie, keywords, { ...baseCheckinOpts, dryRun: DRY_RUN });
     } catch (e) {
       signError = '签到异常:' + String((e && e.message) || e).slice(0, 60);
       log(`❌ 账号「${acc.name}」${signError}（不影响活动页/发帖，继续）`);
@@ -293,8 +342,10 @@ async function main() {
       continue;
     }
 
+    // 列表为空（接口抽风）单独识别——不当成普通签到失败，交给整轮兜底重试
+    const isListEmpty = !!(r && r.listEmpty);
     // 签到模块的非 Cookie 失效错误：只记录失败明细，不跳过发帖
-    if (r && r.error) signError = r.error;
+    if (r && r.error && !isListEmpty) signError = r.error;
     if (signError) {
       log(`⚠️ 账号「${acc.name}」签到未跑通：${signError}（不影响活动页/发帖，继续）`);
       failures.push(`${acc.name}: 签到-${signError}`);
@@ -305,7 +356,9 @@ async function main() {
     const signAlready = r ? r.checkedInBefore : 0;
     const signFail = r ? r.failedCheckin : 0;
     log(`账号「${acc.name}」签到完成：总${r ? r.totalTopics : 0} 命中${r ? r.matchedTopics : 0} 已签${signAlready} 新签${signNew} 失败${signFail}`);
-    if (r && r.matchedTopics === 0) {
+    if (isListEmpty) {
+      log(`⚠️ 账号「${acc.name}」超话列表为空（当场重试 ${r.listEmptyRetries} 次仍空，接口抽风/限流），登记整轮兜底，稍后再试一次`);
+    } else if (r && r.matchedTopics === 0) {
       log(`⚠️ 账号「${acc.name}」命中 0 个超话（白名单关键词没匹配到，或该账号没关注目标超话），本账号不会执行任何动作`);
     }
     if (r) {
@@ -316,11 +369,18 @@ async function main() {
     totalNew += signNew;
     totalFail += signFail;
     totalAlready += signAlready;
-    accountResults.push({
-      name: acc.name, status: signError ? 'error' : 'ok',
+    const ar = {
+      name: acc.name, status: isListEmpty ? 'list_empty' : (signError ? 'error' : 'ok'),
       new: signNew, already: signAlready, fail: signFail,
       uid: r ? r.uid : '', ...(signError ? { error: signError } : {}),
-    });
+    };
+    if (isListEmpty) {
+      ar.listEmpty = true;
+      ar.listEmptyRetries = r.listEmptyRetries || 0;
+      // 签到模块零成功 → 登记兜底（先记标记，等发帖也跑完再统一入队，避免重复判断）
+      acctState.signEmpty = true;
+    }
+    accountResults.push(ar);
     if (signFail > 0) failures.push(`${acc.name}: ${signFail} 个超话失败`);
 
     // ===== 活动页任务（独立于签到；失败不影响主流程）=====
@@ -357,21 +417,10 @@ async function main() {
       let pr;
       try {
         pr = await postAndComment(acc.cookie, {
-          topics: postCfg.topics,
-          postTexts: postCfg.postTexts,
-          commentTexts: postCfg.commentTexts,
-          postN: postCfg.postN,
-          perTopic: postCfg.perTopic,
-          repostN: postCfg.repostN,
-          filterWords: postCfg.filterWords,
-          commentFixed: postCfg.commentFixed,
-          repostFixed: postCfg.repostFixed,
-          gapMinMs: postCfg.gapMinMs,
-          gapMaxMs: postCfg.gapMaxMs,
-          log, dryRun: DRY_RUN,
+          ...basePostOpts, listRetryN, listRetryGapMs, log, dryRun: DRY_RUN,
         });
       } catch (e) {
-        pr = { posts: 0, comments: 0, reposts: 0, failed: 0, error: String((e && e.message) || e).slice(0, 120) };
+        pr = { posts: 0, comments: 0, reposts: 0, failed: 0, listEmpty: false, error: String((e && e.message) || e).slice(0, 120) };
       }
       if (actResult && actResult.tasksDone) totalActivityTasks += actResult.tasksDone;
       totalPosts += pr.posts || 0;
@@ -384,11 +433,40 @@ async function main() {
       ar.reposts = pr.reposts || 0;
       ar.postFail = pr.failed || 0;
       ar.postError = pr.error || '';
+      if (pr.listEmpty) {
+        ar.postListEmpty = true;
+        ar.postListEmptyRetries = pr.listEmptyRetries || 0;
+      }
       if (pr.error && pr.error !== 'no_texts') {
         failures.push(`${acc.name}: 发帖评论-${pr.error}`);
       }
-      log(`账号「${acc.name}」发帖评论完成：发帖${pr.posts} 评论${pr.comments} 失败${pr.failed}` +
+      log(`账号「${acc.name}」发帖评论完成：发帖${pr.posts} 评论${pr.comments} 转发${pr.reposts} 失败${pr.failed}` +
         (pr.error ? `（${pr.error}）` : ''));
+
+      // 发帖模块「零成功写操作」→ 登记兜底（posts/comments/reposts 全 0 才登记，
+      // 有过任一成功就不重跑，避免重复发帖/评论/转发）。no_texts 是配置问题，跳过。
+      if ((pr.posts || 0) === 0 && (pr.comments || 0) === 0 && (pr.reposts || 0) === 0
+          && pr.error !== 'no_texts') {
+        acctState.postEmpty = true;
+        if (pr.listEmpty) {
+          log(`⚠️ 账号「${acc.name}」发帖列表为空（当场重试 ${pr.listEmptyRetries} 次仍空），登记整轮兜底`);
+        }
+      }
+    }
+
+    // 签到/发帖「零成功」模块 → 本账号入兜底队列（整轮结束后统一重跑空模块）。
+    // 每个模块独立判定：签到零成功就重跑签到，发帖零成功就重跑发帖；
+    // 两个都零成功（你说的"连着啥都没做"）就整体都重跑。只重跑零成功的模块，永不重复已成功动作。
+    // 同账号没有 Cookie 失效（上面已 continue）；activity 是附加动作，不纳入兜底避免重复计数。
+    const signZero = (signNew === 0 && signAlready === 0); // 签到新签+已签都 0
+    if (acctState.signEmpty || signZero) acctState.signEmpty = true;
+    if (acctState.signEmpty || acctState.postEmpty) {
+      fallbackAccounts.push({
+        acc,
+        ar: accountResults[accountResults.length - 1],
+        signEmpty: acctState.signEmpty,
+        postEmpty: acctState.postEmpty,
+      });
     }
 
     // 账号间隔：等上一个账号跑完再开下一个，模拟真人逐个操作（最后一个不等）
@@ -398,6 +476,127 @@ async function main() {
       log(`⏳ 账号间隔：等待 ${(waitMs / 1000).toFixed(1)} 秒后继续下一个账号…`);
       await new Promise(res => setTimeout(res, waitMs));
     }
+  }
+
+  // ===== 整轮兜底：签到/发帖「零成功」的账号集中再试一轮 =====
+  // 核心原则：只重跑「这次一个动作都没做成」的模块——
+  //   · 签到幂等（已签的仍是已签），零成功时重跑安全；
+  //   · 发帖/评论/转发只有 posts+comments+reposts 全 0 才重跑，有过任一成功就不碰，避免重复发帖。
+  // 这样「签到+转发+发帖全为空」的账号会在这一轮整体重跑，正好对应用户观察的「无动作连着啥都没做」。
+  if (fallbackAccounts.length && !DRY_RUN) {
+    const signCnt = fallbackAccounts.filter(x => x.signEmpty).length;
+    const postCnt = fallbackAccounts.filter(x => x.postEmpty).length;
+    log(`\n========== 整轮兜底：${fallbackAccounts.length} 个账号（签到空 ${signCnt}｜发帖空 ${postCnt}）===========`);
+    const recoveredNames = [];
+    for (let i = 0; i < fallbackAccounts.length; i++) {
+      const { acc, ar, signEmpty, postEmpty } = fallbackAccounts[i];
+      // 兜底间隔：与账号间隔同源，模拟真人、给微博接口降温
+      if (accountGapMs > 0) {
+        const wait = accountGapMs + Math.floor(Math.random() * accountGapMs * 0.5);
+        log(`⏳ 兜底前等待 ${(wait / 1000).toFixed(1)}s 后再试「${acc.name}」…`);
+        await new Promise(res => setTimeout(res, wait));
+      }
+      const modules = [signEmpty ? '签到' : '', postEmpty ? '发帖' : ''].filter(Boolean).join('+');
+      log(`—— 兜底重试「${acc.name}」（重跑：${modules}）——`);
+      let signRecovered = false, postRecovered = false;
+
+      // ---- ① 签到兜底 ----
+      if (signEmpty) {
+        let rr = null;
+        try {
+          rr = await checkinAccount(acc.cookie, keywords, { ...baseCheckinOpts, dryRun: false });
+        } catch (e) {
+          log(`❌ 「${acc.name}」签到兜底异常：${String((e && e.message) || e).slice(0, 80)}`);
+        }
+        if (rr && !rr.listEmpty && !rr.cookieExpired && (rr.newlyCheckedIn + rr.checkedInBefore) > 0) {
+          // 兜底成功：用这次结果覆盖该账号的签到计数（首轮本来就是 0，直接覆盖不会重复）
+          ar.status = 'ok';
+          ar.new = rr.newlyCheckedIn || 0;
+          ar.already = rr.checkedInBefore || 0;
+          ar.fail = rr.failedCheckin || 0;
+          ar.uid = rr.uid || ar.uid;
+          ar.listEmpty = false;
+          ar.signRecovered = true;
+          totalNew += rr.newlyCheckedIn || 0;
+          totalAlready += rr.checkedInBefore || 0;
+          totalFail += rr.failedCheckin || 0;
+          signRecovered = true;
+          log(`✅ 「${acc.name}」签到兜底成功：拉到 ${rr.totalTopics} 个超话，命中 ${rr.matchedTopics}，新签 ${rr.newlyCheckedIn} 已签 ${rr.checkedInBefore}`);
+        } else if (rr && !rr.listEmpty && rr.totalTopics > 0 && rr.matchedTopics === 0) {
+          // 列表拉到了但白名单没匹配到：真·没关注目标超话，不是接口故障，兜底也无能为力，
+          // 不误报成"兜底失败"，保留普通"无动作"即可。
+          log(`「${acc.name}」签到兜底后列表正常(${rr.totalTopics}个)但未匹配白名单 → 该号确实没关注目标超话，不算失败`);
+        } else {
+          const why = rr ? (rr.error || '仍为空') : '异常';
+          ar.signFallbackFinal = true;
+          // 用兜底失败明细替换首轮明细，避免同一问题报两次
+          const prefix = `${acc.name}: `;
+          for (let k = failures.length - 1; k >= 0; k--) {
+            if (failures[k].startsWith(prefix) && /签到-|个超话失败/.test(failures[k])) failures.splice(k, 1);
+          }
+          failures.push(`${acc.name}: 签到零成功，整轮兜底仍失败（${why}）`);
+          log(`❌ 「${acc.name}」签到兜底后仍无动作（${why}）`);
+        }
+      }
+
+      // ---- ② 发帖/评论/转发兜底（仅首轮零成功，安全不重复）----
+      if (postEmpty && postAndComment) {
+        await new Promise(res => setTimeout(res, 1500 + Math.floor(Math.random() * 1500))); // 签到与发帖之间留间隔
+        let pr = null;
+        try {
+          pr = await postAndComment(acc.cookie, { ...basePostOpts, listRetryN, listRetryGapMs, log, dryRun: false });
+        } catch (e) {
+          log(`❌ 「${acc.name}」发帖兜底异常：${String((e && e.message) || e).slice(0, 80)}`);
+        }
+        if (pr && ((pr.posts || 0) + (pr.comments || 0) + (pr.reposts || 0)) > 0) {
+          // 兜底成功：首轮全 0，直接覆盖为本次计数
+          ar.posts = pr.posts || 0;
+          ar.comments = pr.comments || 0;
+          ar.reposts = pr.reposts || 0;
+          ar.postFail = pr.failed || 0;
+          ar.postError = '';
+          ar.postListEmpty = false;
+          ar.postRecovered = true;
+          totalPosts += pr.posts || 0;
+          totalComments += pr.comments || 0;
+          totalReposts += pr.reposts || 0;
+          totalPostFail += pr.failed || 0;
+          postRecovered = true;
+          log(`✅ 「${acc.name}」发帖兜底成功：发帖${pr.posts} 评论${pr.comments} 转发${pr.reposts}`);
+        } else {
+          const why = pr ? (pr.error || '仍为空') : '异常';
+          ar.postFallbackFinal = true;
+          // 用兜底失败明细替换首轮明细，避免同一问题报两次
+          const prefix = `${acc.name}: `;
+          for (let k = failures.length - 1; k >= 0; k--) {
+            if (failures[k].startsWith(prefix) && /发帖评论-/.test(failures[k])) failures.splice(k, 1);
+          }
+          failures.push(`${acc.name}: 发帖零成功，整轮兜底仍失败（${why}）`);
+          log(`❌ 「${acc.name}」发帖兜底后仍无动作（${why}）`);
+        }
+      }
+
+      if (signRecovered || postRecovered) {
+        ar.recovered = true; // 邮件里标「兜底成功」
+        const done = [signRecovered ? '签' : '', postRecovered ? '发' : ''].filter(Boolean).join('+');
+        recoveredNames.push(`${acc.name}(${done})`);
+        // 兜底已救回的模块：清掉它首轮留下的失败明细，避免 Actions 误标红 / 邮件误报「❌失败」。
+        // 只删首轮的「签到-xxx / N个超话失败 / 发帖评论-xxx」，保留兜底仍失败的条目。
+        const prefix = `${acc.name}: `;
+        for (let k = failures.length - 1; k >= 0; k--) {
+          const f = failures[k];
+          if (!f.startsWith(prefix)) continue;
+          if (/兜底仍失败/.test(f)) continue; // 兜底没救回来的模块，保留失败标记
+          // 该模块确实被救回才删：签到救回删「签到-」「N个超话失败」；发帖救回删「发帖评论-」
+          if ((signRecovered && /签到-|个超话失败/.test(f)) || (postRecovered && /发帖评论-/.test(f))) {
+            failures.splice(k, 1);
+          }
+        }
+      }
+    }
+    log(`========== 兜底结束：成功 ${recoveredNames.length}/${fallbackAccounts.length} 个${recoveredNames.length ? ' → ' + recoveredNames.join('、') : ''} ==========`);
+  } else if (fallbackAccounts.length && DRY_RUN) {
+    log(`（dry-run 模式，跳过对 ${fallbackAccounts.length} 个零成功账号的兜底重试）`);
   }
 
   log('================ 汇总 ================');
@@ -637,9 +836,27 @@ async function sendSummaryMail(ctx) {
 function formatAccountHtml(rows) {
   const badge = (r) => {
     if (r.status === 'expired') return '<span style="color:#cf222e">❌ 已失效</span>';
-    if (r.status === 'error') return `<span style="color:#cf222e">❌ ${escapeHtmlLite(r.error || '异常')}</span>`;
-    if (r.status === 'ok' && !r.new && !r.already && !r.fail) return '<span style="color:#bf8700">⚠️ 无动作</span>';
-    if (r.fail > 0) return '<span style="color:#bf8700">⚠️ 部分失败</span>';
+    if (r.status === 'error' && !r.listEmptyFinal && !r.signFallbackFinal && !r.postFallbackFinal) {
+      return `<span style="color:#cf222e">❌ ${escapeHtmlLite(r.error || '异常')}</span>`;
+    }
+    // 兜底仍失败：签到/发帖零成功且整轮兜底也没救回来，单独标红
+    if (r.signFallbackFinal || r.postFallbackFinal || r.listEmptyFinal) {
+      const parts = [r.signFallbackFinal ? '签到' : '', r.postFallbackFinal ? '发帖' : '',
+        r.listEmptyFinal && !r.signFallbackFinal ? '列表为空' : ''].filter(Boolean).join('/');
+      return `<span style="color:#cf222e" title="零成功+整轮兜底仍失败">⚠️ 兜底失败(${parts})</span>`;
+    }
+    // 兜底成功：标明救回了哪些模块（兼容旧版 listEmpty 单模块）
+    if (r.recovered) {
+      const parts = [r.signRecovered ? '签' : '', r.postRecovered ? '发' : ''].filter(Boolean).join('+');
+      return `<span style="color:#1a7f37" title="首轮零成功，整轮兜底后成功">✅ 兜底成功${parts ? '(' + parts + ')' : ''}</span>`;
+    }
+    if (r.status === 'list_empty' || r.postListEmpty) {
+      return '<span style="color:#bf8700" title="列表为空，已登记整轮兜底">⏳ 待兜底</span>';
+    }
+    if (r.status === 'ok' && !r.new && !r.already && !r.fail && !r.posts && !r.comments && !r.reposts) {
+      return '<span style="color:#bf8700">⚠️ 无动作</span>';
+    }
+    if (r.fail > 0 || r.postFail > 0) return '<span style="color:#bf8700">⚠️ 部分失败</span>';
     return '<span style="color:#1a7f37">✅ 正常</span>';
   };
   const showPost = rows.some(r => r.posts !== undefined || r.comments !== undefined || r.reposts !== undefined);

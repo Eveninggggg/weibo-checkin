@@ -223,7 +223,14 @@ async function postAndComment(cookieStr, opt = {}) {
   const result = {
     ok: false, uid: '', error: '',
     topics: [], posts: 0, comments: 0, reposts: 0, failed: 0,
+    // 【空列表修复】列表接口偶发返回 ok:1 但 cards=[]（限流/风控/抽风），
+    // 之前会当成「该号没命中任何超话」静默返回 → 上层看到 posts/comments/reposts 全 0
+    // 却无法区分「真没关注」还是「接口抽风」。这里当场重试几次，仍空才标记 listEmpty。
+    listEmpty: false, listEmptyRetries: 0,
   };
+  // 空列表当场重试次数/间隔（与 checkin.js 同源，可由上层透传）
+  const listRetryN = Number.isFinite(opt.listRetryN) ? Math.max(0, opt.listRetryN) : 3;
+  const listRetryGapMs = Number.isFinite(opt.listRetryGapMs) ? Math.max(0, opt.listRetryGapMs) : 2500;
 
   // 文本池为空 → 没必要启动浏览器
   if (!postTexts.length || !commentTexts.length) {
@@ -258,28 +265,60 @@ async function postAndComment(cookieStr, opt = {}) {
     result.uid = String(info.uid || '');
 
     // 2) 拉关注超话列表（翻页拉全，单页上限 10 个），筛出命中白名单的
+    // 【空列表修复】接口偶发 ok:1 但 cards=[]，之前直接当成「没命中任何超话」静默返回。
+    // 现在当场重试 listRetryN 次（带递增间隔+刷新页面），仍为空才标记 listEmpty=true，
+    // 交给上层做整轮兜底，不再伪装成「无动作」。
     const MAX_LIST_PAGES = 5;
-    let allTopics = [];
-    const seenCids = new Set();
-    for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
-      const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
-      if (!list.data || list.data.ok !== 1) {
-        if (pg === 1) {
-          result.error = 'list_failed';
-          log(`发帖评论：超话列表拉取失败 ${safeStr(list.raw || list.data, 120)}`);
-          return result;
+    const fetchTopicsOnce = async () => {
+      let topics = [];
+      const seenCids = new Set();
+      let hardFail = false;
+      for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
+        const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+        if (!list.data || list.data.ok !== 1) {
+          if (pg === 1) {
+            hardFail = true;
+            log(`发帖评论：超话列表拉取失败 ${safeStr(list.raw || list.data, 120)}`);
+          }
+          break;
         }
-        break;
+        const pageTopics = extractSuperTopics(list.data);
+        if (!pageTopics.length) break;
+        for (const t of pageTopics) {
+          if (seenCids.has(t.cid)) continue;
+          seenCids.add(t.cid);
+          topics.push(t);
+        }
+        // 此接口不满页也可能有下一页，只能靠「空页」判断结束
+        await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
       }
-      const pageTopics = extractSuperTopics(list.data);
-      if (!pageTopics.length) break;
-      for (const t of pageTopics) {
-        if (seenCids.has(t.cid)) continue;
-        seenCids.add(t.cid);
-        allTopics.push(t);
+      return { topics, hardFail };
+    };
+
+    let allTopics = [];
+    let lastHardFail = false;
+    for (let attempt = 0; attempt <= listRetryN; attempt++) {
+      const got = await fetchTopicsOnce();
+      allTopics = got.topics;
+      lastHardFail = got.hardFail;
+      if (allTopics.length) break; // 拉到了就继续
+      if (attempt < listRetryN) {
+        result.listEmptyRetries = attempt + 1;
+        const wait = listRetryGapMs * (attempt + 1) + Math.floor(Math.random() * 800);
+        log(`发帖评论：超话列表为空，第 ${attempt + 1}/${listRetryN} 次当场重试，等待 ${(wait / 1000).toFixed(1)} 秒后重拉…`);
+        await new Promise(res => setTimeout(res, wait));
+        try { await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }); } catch (e) { /* 刷新失败不影响下次 fetch */ }
       }
-      // 此接口不满页也可能有下一页，只能靠「空页」判断结束
-      await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
+    }
+    if (!allTopics.length) {
+      // 仍为空：区分「请求失败」和「接口返回空」，都标 listEmpty 交给上层兜底
+      result.listEmpty = true;
+      result.error = lastHardFail ? 'list_failed' : 'list_empty';
+      log(`发帖评论：连续 ${listRetryN + 1} 次列表为空（${lastHardFail ? '拉取失败' : '接口抽风'}），标记 listEmpty，等待整轮兜底重试`);
+      return result;
+    }
+    if (result.listEmptyRetries) {
+      log(`发帖评论：超话列表在当场重试 ${result.listEmptyRetries} 次后拉到 ${allTopics.length} 个`);
     }
     const hit = allTopics.filter(t => matchKeyword(t.name, topics));
     log(`发帖评论：关注超话 ${allTopics.length} 个，命中白名单 ${hit.length} 个 [${hit.map(t => t.name).join('、')}]`);
