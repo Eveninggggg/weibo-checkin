@@ -178,12 +178,18 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
   const topicGapMs = Number.isFinite(opt.topicGapMs) ? opt.topicGapMs : 4000;
   // 签到失败换签名重试次数（默认2，0=不重试）；可配 WEIBO_SIGN_RETRY_N
   const signRetryN = Number.isFinite(opt.signRetryN) ? Math.max(0, opt.signRetryN) : 2;
+  // 列表为空重试：微博接口偶发返回 ok:1 但 cards 为空（限流/风控/抽风），
+  // 之前会被当成「该号没关注任何超话」静默显示「无动作」。这里当场重试几次，
+  // 仍为空才标记 listEmpty=true，交给上层做整轮兜底。
+  const listRetryN = Number.isFinite(opt.listRetryN) ? Math.max(0, opt.listRetryN) : 3;
+  const listRetryGapMs = Number.isFinite(opt.listRetryGapMs) ? Math.max(0, opt.listRetryGapMs) : 2500;
   const log = typeof opt.log === 'function' ? opt.log : () => {};
   const dryRun = !!opt.dryRun;
   const result = {
     ok: false, uid: '', nickname: '',
     totalTopics: 0, matchedTopics: 0, checkedInBefore: 0,
     newlyCheckedIn: 0, failedCheckin: 0, topics: [], error: '', cookieExpired: false,
+    listEmpty: false, listEmptyRetries: 0,  // 列表为空（接口抽风）标记 + 当场重试次数
   };
 
   const browser = await chromium.launch({
@@ -222,31 +228,58 @@ async function checkinAccount(cookieStr, includeKeywords = [], opt = {}) {
 
     // 2) 拉取超话列表（翻页拉全：接口单页最多 10 个，关注多的账号梓渝可能在第二页之后，
     //    只拉第一页会导致「部分账号不报错但整个账号啥都不干」）
+    // 【空列表修复】微博接口偶发返回 ok:1 但 cards=[]（限流/风控/抽风），
+    // 原逻辑直接 break 当成「没关注任何超话」→ 静默显示「无动作」。
+    // 现在：空列表当场重试 listRetryN 次（带递增间隔），仍为空才标记 listEmpty=true。
     const MAX_LIST_PAGES = 5;
-    let topics = [];
-    const seenNames = new Set();
-    for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
-      const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
-      if (!list.data || list.data.ok !== 1) {
-        if (pg === 1) {
-          result.error = 'list_failed';
-          log(`超话列表拉取失败: HTTP ${list.status}`);
-          return result;
+    const fetchTopicsOnce = async () => {
+      let topics = [];
+      const seenNames = new Set();
+      let hardFail = false;
+      for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
+        const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+        if (!list.data || list.data.ok !== 1) {
+          if (pg === 1) { hardFail = true; log(`超话列表拉取失败: HTTP ${list.status}`); }
+          break; // 后续页偶尔失败不算致命，用已拉到的继续
         }
-        break; // 后续页偶尔失败不算致命，用已拉到的继续
+        const pageTopics = extractTopics(list.data);
+        if (!pageTopics.length) break;
+        for (const t of pageTopics) {
+          if (seenNames.has(t.name)) continue; // 跨页偶发重复，去重
+          seenNames.add(t.name);
+          topics.push(t);
+        }
+        // 注意：此接口的页不一定满 10 条，不满页不代表没有下一页，只能靠「空页」判断结束
+        await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
       }
-      const pageTopics = extractTopics(list.data);
-      if (!pageTopics.length) break;
-      for (const t of pageTopics) {
-        if (seenNames.has(t.name)) continue; // 跨页偶发重复，去重
-        seenNames.add(t.name);
-        topics.push(t);
+      return { topics, hardFail };
+    };
+
+    let topics = [];
+    let lastHardFail = false;
+    for (let attempt = 0; attempt <= listRetryN; attempt++) {
+      const got = await fetchTopicsOnce();
+      topics = got.topics;
+      lastHardFail = got.hardFail;
+      if (topics.length) break; // 拉到了就跳出
+      if (attempt < listRetryN) {
+        result.listEmptyRetries = attempt + 1;
+        const wait = listRetryGapMs * (attempt + 1) + Math.floor(Math.random() * 800);
+        log(`⚠️ 超话列表为空（接口返回空/抽风），第 ${attempt + 1}/${listRetryN} 次当场重试，等待 ${(wait / 1000).toFixed(1)}s…`);
+        await new Promise(res => setTimeout(res, wait));
+        // 重试前刷新页面上下文，避免同一失效会话一直返回空
+        try { await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }); } catch (_) {}
       }
-      // 注意：此接口的页不一定满 10 条，不满页不代表没有下一页，只能靠「空页」判断结束
-      await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
+    }
+    if (!topics.length) {
+      // 仍为空：区分「硬失败」和「接口抽风返回空」，都标记为 listEmpty 交给上层兜底
+      result.listEmpty = true;
+      result.error = lastHardFail ? 'list_failed' : 'list_empty';
+      log(`❌ 超话列表连续 ${listRetryN + 1} 次为空（${lastHardFail ? '请求失败' : '接口返回空'}），标记 listEmpty，等待整轮兜底重试`);
+      return result;
     }
     result.totalTopics = topics.length;
-    log(`超话列表获取成功，共 ${topics.length} 个（已翻页拉全）`);
+    log(`超话列表获取成功，共 ${topics.length} 个（已翻页拉全）${result.listEmptyRetries ? `（当场重试 ${result.listEmptyRetries} 次后成功）` : ''}`);
 
     // 3) 逐个处理
     for (const t of topics) {
