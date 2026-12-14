@@ -144,6 +144,8 @@ jobs:
           # 列表为空重试：接口偶发返回空列表时，当场重试次数/间隔；整轮结束后还会对空列表账号再兜底重试一次
           WEIBO_LIST_RETRY_N: ${{ secrets.WEIBO_LIST_RETRY_N }}
           WEIBO_LIST_RETRY_GAP_MS: ${{ secrets.WEIBO_LIST_RETRY_GAP_MS }}
+          # 关注超话列表最大翻页数（since_id 游标翻页；关注超话特别多时可加大，默认20）
+          WEIBO_LIST_MAX_PAGES: ${{ secrets.WEIBO_LIST_MAX_PAGES }}
           WEIBO_ACCOUNT_GAP_MS: ${{ secrets.WEIBO_ACCOUNT_GAP_MS }}
           # 账号顺序随机化：默认每次运行都打乱顺序降低风控；留空=开启，填 0=按配置原顺序
           WEIBO_SHUFFLE_ACCOUNTS: ${{ secrets.WEIBO_SHUFFLE_ACCOUNTS }}
@@ -173,6 +175,8 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}          # 邮箱 SMTP 授权码（非登录密码！）
           ALERT_TO: ${{ secrets.ALERT_TO }}            # 收件邮箱，多个用逗号分隔；留空=发给自己
           MAIL_ALWAYS: ${{ secrets.MAIL_ALWAYS }}      # 填 0 = 仅异常/预警时发信；留空 = 每天都发
+          MAIL_RETRY_N: ${{ secrets.MAIL_RETRY_N }}    # 邮件偶发失败(socket/超时)重试次数，默认3
+          MAIL_RETRY_GAP_MS: ${{ secrets.MAIL_RETRY_GAP_MS }}  # 邮件重试基础间隔，默认2000ms，逐次翻倍
           COOKIE_WARN_DAYS: ${{ secrets.COOKIE_WARN_DAYS }}  # 提前几天提醒，留空=7
         run: |
           if [ "${{ github.event.inputs.cookie_only }}" = "true" ]; then
