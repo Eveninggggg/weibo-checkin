@@ -281,13 +281,56 @@ function sendMail(mail) {
   });
 }
 
-/** 便捷：发一封中文通知邮件，失败只打日志不抛错 */
+/**
+ * 判断是否为「偶发/网络类」错误——这类重试通常能成功；
+ * 配置/认证类错误（授权码错、没配置、收件人空、行过长等）重试也没用，不浪费时间。
+ */
+function isTransientMailError(err) {
+  const s = String(err || '');
+  // 网络/连接类：socket、超时、连接重置/拒绝、TLS 握手、断管等
+  if (/socket|timeout|timed?\s*out|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE|EAI_AGAIN|tls:|连接|network/i.test(s)) {
+    return true;
+  }
+  // 服务器临时故障：4xx 中除认证外的，及 451/452 等
+  if (/\b(421|450|451|452)\b/.test(s)) return true;
+  // 明确的永久性错误：不重试
+  if (/smtp_not_configured|no_recipient|535|密码认证|用户名|AUTH|Line too long|550|553|554/i.test(s)) {
+    return false;
+  }
+  // 其余未知错误保守起见也试一次（成本很低）
+  return true;
+}
+
+/** 等待 n 毫秒 */
+const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+
+/**
+ * 便捷：发一封中文通知邮件，失败只打日志不抛错。
+ * 【偶发失败重试】socket/timeout 等网络抖动是偶发的（GitHub Actions 网络尤其常见），
+ * 一次失败就放弃会导致本该发出的报告丢失。这里对偶发错误做递增间隔重试。
+ * 次数/间隔可配：MAIL_RETRY_N（默认 3）、MAIL_RETRY_GAP_MS（默认 2000，逐次翻倍）。
+ */
 async function notify(subject, text, html) {
   if (!mailConfigured()) {
     console.log(`[mail] 未配置 SMTP，跳过发信。内容预览：${subject}`);
     return { ok: false, error: 'smtp_not_configured' };
   }
-  const r = await sendMail({ subject, text, html });
+  const retryN = Number.isFinite(Number(process.env.MAIL_RETRY_N))
+    ? Math.max(0, Number(process.env.MAIL_RETRY_N)) : 3;
+  const baseGap = Number.isFinite(Number(process.env.MAIL_RETRY_GAP_MS))
+    ? Math.max(0, Number(process.env.MAIL_RETRY_GAP_MS)) : 2000;
+
+  let r = { ok: false, error: 'unknown' };
+  for (let attempt = 0; attempt <= retryN; attempt++) {
+    r = await sendMail({ subject, text, html });
+    if (r.ok) break;
+    const canRetry = attempt < retryN && isTransientMailError(r.error);
+    if (!canRetry) break;
+    const wait = baseGap * Math.pow(2, attempt) + Math.floor(Math.random() * 500); // 递增间隔 + 抖动
+    console.log(`[mail] 第 ${attempt + 1}/${retryN} 次发送失败（${r.error}），判定为偶发错误，${(wait / 1000).toFixed(1)}s 后重试…`);
+    await sleep(wait);
+  }
+
   if (r.ok) {
     console.log(`[mail] ✅ 已发送：${subject} → ${recipients().join(', ')}`);
   } else {

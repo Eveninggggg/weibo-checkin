@@ -123,20 +123,50 @@ async function pagePost(page, url, params) {
   }, { u: url, p: params });
 }
 
-/** 从关注超话列表提取 [{name, cid}]，cid = 100808xxxx（超话 containerid） */
+/**
+ * 从任意 scheme 字符串里提取超话 containerid（100808 开头）。
+ * 兼容 containerid=100808xxx、containerid%3D100808xxx（URL 编码）、/100808xxx 等多种格式。
+ */
+function parseSuperCid(scheme) {
+  const s = String(scheme || '');
+  // 先看标准 query 形式，再看 URL 编码形式，最后兜底直接找 100808 数字串
+  let m = s.match(/containerid=(100808\d+)/i);
+  if (!m) m = s.match(/containerid%3D(100808\d+)/i);
+  if (!m) m = s.match(/(100808\d{6,})/);
+  return m ? m[1] : '';
+}
+
+/**
+ * 从关注超话列表提取 [{name, cid}]，cid = 100808xxxx（超话 containerid）。
+ * 【修复】旧版只认 item.scheme，且要求它含 containerid=100808，否则整条丢弃——
+ * 若某些超话（如梓渝）卡片的 scheme 字段格式不同/为空，就会被静默跳过 →
+ * "明明关注了却命中 0 个白名单"。现在与签到保持一致：只要有 title_sub 就视为一个超话，
+ * cid 从 item.scheme、item.buttons[].scheme、item.containerid 等多处兜底提取。
+ */
 function extractSuperTopics(data) {
   const out = [];
   const cards = (data && data.data && data.data.cards) || [];
   const seen = new Set();
   for (const card of cards) {
-    for (const item of (card.card_group || [])) {
-      if (!item || !item.title_sub || !item.scheme) continue;
-      const m = String(item.scheme).match(/containerid=(100808[^&]+)/);
-      if (!m) continue;
-      const cid = decodeURIComponent(m[1]);
-      if (seen.has(cid)) continue;
-      seen.add(cid);
-      out.push({ name: item.title_sub, cid });
+    // 超话通常在 card.card_group 里；兼容 card 本身就是一个超话项的情况
+    const items = [];
+    if (Array.isArray(card.card_group)) items.push(...card.card_group);
+    if (card.title_sub) items.push(card);
+    for (const item of items) {
+      if (!item || !item.title_sub) continue;
+      // cid 多来源兜底：item.scheme → 按钮 scheme → item.containerid/id
+      let cid = parseSuperCid(item.scheme);
+      if (!cid && Array.isArray(item.buttons)) {
+        for (const b of item.buttons) {
+          cid = parseSuperCid(b && (b.scheme || b.containerid));
+          if (cid) break;
+        }
+      }
+      if (!cid) cid = parseSuperCid(item.containerid || item.id);
+      const name = item.title_sub;
+      if (seen.has(name)) continue; // 按名字去重（cid 可能为空）
+      seen.add(name);
+      out.push({ name, cid });
     }
   }
   return out;
@@ -231,6 +261,9 @@ async function postAndComment(cookieStr, opt = {}) {
   // 空列表当场重试次数/间隔（与 checkin.js 同源，可由上层透传）
   const listRetryN = Number.isFinite(opt.listRetryN) ? Math.max(0, opt.listRetryN) : 3;
   const listRetryGapMs = Number.isFinite(opt.listRetryGapMs) ? Math.max(0, opt.listRetryGapMs) : 2500;
+  // 关注列表最大翻页数：旧版写死 5 页（约 50 个），关注超话多时目标排在第 5 页之后
+  // 就会命中 0 → 发帖全空 → 兜底也翻不到 → 误报"仍为空"。默认 20 页（约 200 个），可配。
+  const listMaxPages = Number.isFinite(opt.listMaxPages) ? Math.max(1, opt.listMaxPages) : 20;
 
   // 文本池为空 → 没必要启动浏览器
   if (!postTexts.length || !commentTexts.length) {
@@ -268,13 +301,17 @@ async function postAndComment(cookieStr, opt = {}) {
     // 【空列表修复】接口偶发 ok:1 但 cards=[]，之前直接当成「没命中任何超话」静默返回。
     // 现在当场重试 listRetryN 次（带递增间隔+刷新页面），仍为空才标记 listEmpty=true，
     // 交给上层做整轮兜底，不再伪装成「无动作」。
-    const MAX_LIST_PAGES = 5;
+    const MAX_LIST_PAGES = listMaxPages;
     const fetchTopicsOnce = async () => {
       let topics = [];
       const seenCids = new Set();
       let hardFail = false;
+      // 【关键修复】followsuper 接口翻页游标是 since_id，不是 page（page 每页都返回第一页的10个）。
+      let sinceId = '';
+      let emptyStreak = 0;
       for (let pg = 1; pg <= MAX_LIST_PAGES; pg++) {
-        const list = await pageFetch(page, LIST_API + (pg > 1 ? '&page=' + pg : ''));
+        const url = LIST_API + (sinceId ? '&since_id=' + encodeURIComponent(sinceId) : '');
+        const list = await pageFetch(page, url);
         if (!list.data || list.data.ok !== 1) {
           if (pg === 1) {
             hardFail = true;
@@ -283,13 +320,23 @@ async function postAndComment(cookieStr, opt = {}) {
           break;
         }
         const pageTopics = extractSuperTopics(list.data);
-        if (!pageTopics.length) break;
         for (const t of pageTopics) {
-          if (seenCids.has(t.cid)) continue;
-          seenCids.add(t.cid);
+          // cid 可能为空（如关注超话的 scheme 里没带 containerid），空 cid 时按名字去重
+          const dedup = t.cid || ('name:' + t.name);
+          if (seenCids.has(dedup)) continue;
+          seenCids.add(dedup);
           topics.push(t);
         }
-        // 此接口不满页也可能有下一页，只能靠「空页」判断结束
+        const nextSince = String((list.data.data && list.data.data.cardlistInfo && list.data.data.cardlistInfo.since_id) || '');
+        if (!nextSince) break;
+        if (nextSince === sinceId) break; // 游标没变，防死循环
+        sinceId = nextSince;
+        if (!pageTopics.length) {
+          emptyStreak += 1;
+          if (emptyStreak >= 2) break;
+        } else {
+          emptyStreak = 0;
+        }
         await new Promise(res => setTimeout(res, 600 + Math.random() * 500));
       }
       return { topics, hardFail };
@@ -321,6 +368,9 @@ async function postAndComment(cookieStr, opt = {}) {
       log(`发帖评论：超话列表在当场重试 ${result.listEmptyRetries} 次后拉到 ${allTopics.length} 个`);
     }
     const hit = allTopics.filter(t => matchKeyword(t.name, topics));
+    // 【诊断日志】把实际拉到的全部超话名 + 白名单打出来，一键核对"为什么没命中"
+    log(`发帖评论·诊断：本次从接口拉到关注超话 ${allTopics.length} 个 → [${allTopics.map(t => t.name).join('、')}]`);
+    log(`发帖评论·诊断：白名单关键词 = [${topics.join('、') || '（空=全部超话）'}]｜命中 ${hit.length} 个 [${hit.map(t => t.name).join('、')}]`);
     log(`发帖评论：关注超话 ${allTopics.length} 个，命中白名单 ${hit.length} 个 [${hit.map(t => t.name).join('、')}]`);
     if (!hit.length) {
       result.ok = true; // 没命中不算失败
