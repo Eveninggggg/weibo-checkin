@@ -141,7 +141,12 @@ jobs:
           # 都留空则用代码默认值（4000 / 30000）。想关闭设为 0。
           WEIBO_TOPIC_GAP_MS: ${{ secrets.WEIBO_TOPIC_GAP_MS }}
           WEIBO_SIGN_RETRY_N: ${{ secrets.WEIBO_SIGN_RETRY_N }}
+          # 列表为空重试：接口偶发返回空列表时，当场重试次数/间隔；整轮结束后还会对空列表账号再兜底重试一次
+          WEIBO_LIST_RETRY_N: ${{ secrets.WEIBO_LIST_RETRY_N }}
+          WEIBO_LIST_RETRY_GAP_MS: ${{ secrets.WEIBO_LIST_RETRY_GAP_MS }}
           WEIBO_ACCOUNT_GAP_MS: ${{ secrets.WEIBO_ACCOUNT_GAP_MS }}
+          # 账号顺序随机化：默认每次运行都打乱顺序降低风控；留空=开启，填 0=按配置原顺序
+          WEIBO_SHUFFLE_ACCOUNTS: ${{ secrets.WEIBO_SHUFFLE_ACCOUNTS }}
           # ---- 发帖+评论（可选；两个文本池都配了才启用）----
           #   WEIBO_POST_TEXTS / WEIBO_COMMENT_TEXTS：每行一条，随机抽
           #   WEIBO_POST_TOPICS：发帖评论针对的超话（如「梓渝」），留空=沿用 WEIBO_KEYWORDS
