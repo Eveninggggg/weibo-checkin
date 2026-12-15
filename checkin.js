@@ -135,7 +135,7 @@ function extractTopics(data) {
       // 兼容标准 containerid= 和 URL 编码 containerid%3D 两种格式
       if (!canCheckin && status === '未知' && item.scheme) {
         const s = String(item.scheme);
-        if (/containerid(%3D|=)100808\d+/i.test(s)) {
+        if (/containerid(%3D|=)100808[0-9a-z]+/i.test(s)) {
           canCheckin = true; scheme = s; status = '可签到(保底)';
         }
       }
