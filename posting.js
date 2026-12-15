@@ -129,10 +129,12 @@ async function pagePost(page, url, params) {
  */
 function parseSuperCid(scheme) {
   const s = String(scheme || '');
-  // 先看标准 query 形式，再看 URL 编码形式，最后兜底直接找 100808 数字串
-  let m = s.match(/containerid=(100808\d+)/i);
-  if (!m) m = s.match(/containerid%3D(100808\d+)/i);
-  if (!m) m = s.match(/(100808\d{6,})/);
+  // 【修复】微博超话 cid 新格式为「100808 + 字母数字混合」(如梓渝 100808b605a0014c09819072d77e8e4798710b)，
+  // 旧正则 100808\d+ 只认纯数字，遇到带字母的 cid 会提取失败 → 水贴 cid 为空 → 拉不到水贴 → 评论/转发全跳过。
+  // 放宽为 [0-9a-z]+，兼容纯数字(旧)与字母数字混合(新)两种格式。
+  let m = s.match(/containerid=(100808[0-9a-z]+)/i);
+  if (!m) m = s.match(/containerid%3D(100808[0-9a-z]+)/i);
+  if (!m) m = s.match(/(100808[0-9a-z]{6,})/i);
   return m ? m[1] : '';
 }
 
